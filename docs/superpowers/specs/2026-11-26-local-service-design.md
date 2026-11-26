@@ -275,8 +275,8 @@ This project adds the long-running process that the UI and the AI talk to.
 
 ## Decided by the owner
 
-- **No confirm route.** ghostwriter never turns achievements off; the player does it in the
-  game console (see "Achievements").
+- **Achievements:** observing is expected to turn them off; ghostwriter says so plainly and
+  repeats the refused first query (see "Achievements"). No gate, no confirm route.
 - **Rate range:** no maximum; breakpoints instead (see "Rate range").
 - **Library first:** dropped from this project. With 7 factory entries and matching on a
   comment line it would rarely hit, and a wrong match is worse than none. Remembered builds
