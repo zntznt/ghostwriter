@@ -84,7 +84,7 @@ This project adds the long-running process that the UI and the AI talk to.
   as `tools/observe.py` does (`observe`, `suggest`, `--json` output shape).
   *(My call.)* Observe is a job like build (id, poll, cancel), because `observe()` waits
   `seconds` of real game time (30 s by default) and `suggest()` builds rows through
-  `_area`. `achievements_at_risk` is a job state.
+  `_area`.
 - **Off the event loop (my call).** The MCP SDK's HTTP stack is async (Starlette/uvicorn).
   Adapters never run a core call on the event loop; they hand it to a thread pool (for
   example `anyio.to_thread`) or a worker process, so a cold estimate, the warm-up or
@@ -105,58 +105,31 @@ This project adds the long-running process that the UI and the AI talk to.
   still cannot change a save.
 - **A second copy of the logic.** HTTP, MCP and CLI are thin adapters over the same
   functions. No planning, sizing or rate math lives in an adapter.
-- **Surprising the player:** silently disabling achievements, or exposing the RCON
+- **Surprising the player:** disabling achievements without having said so, or exposing the RCON
   password.
 - **Letting a web page drive the service.** Any page open in the player's browser can send
   requests to localhost. See "HTTP safety" below.
 
 ## Constraints and facts
 
-- **Achievements.** Any Lua console command (`/sc`, also over RCON) permanently disables
-  achievements for that save. On a save that still has them, the game refuses the first
-  `/sc` and answers with an "achievements disabled, repeat the command" warning
-  (validator/README.md:202). `observe._query` currently raises "unexpected reply" on it,
-  and `observe()` reads the tick with `int(rcon.command(TICK))`, which would fail on it
-  too. The game itself remembers which saves are already off, so the service stores no
-  state. *(My call.)*
-  - **The service recognizes that warning reply** on every query. It never repeats the
-    command on its own; instead it returns a distinct `achievements_at_risk` result.
-  - **Fail closed (my call).** Over RCON the warning has no reply text (see the Verified
-    bullet below): the refused `/sc` answers the empty string. So any reply to a Lua query that is not the
-    expected format (not JSON, or not an integer for `TICK`) means "not run, block this
-    target", not only the exact warning text. `TICK` goes through the same check instead
-    of a bare `int()` (tools/observe.py:130). The fixture holds `""` as the warning reply; the
-    warning text appears only in the server log.
-  - **One RCON gate per target (my call).** The game runs the next `/sc` it gets after
-    the warning, whoever sends it: an AI retrying `observe`, a second UI click, UI and MCP
-    observing at once, or the CLI run again would turn achievements off with no
-    confirmation. So every RCON message to a host:port goes through one core gate shared
-    by HTTP, MCP and the CLI. After an `achievements_at_risk` reply the gate refuses all
-    Lua to that target, from any adapter, without sending it, until the gate is cleared (below).
-    This short-lived block in memory is the one piece of state "the service stores no
-    state" has to allow.
+- **Achievements (owner's decision, 2026-11-26).** Any Lua console command (`/sc`, also
+  over RCON) permanently disables achievements for that save. A player who adds ghostwriter
+  knows it takes the save off achievements, so observing is expected to do that: there is
+  no gate, no confirm route and no `achievements_at_risk` state. ghostwriter says it once,
+  plainly: in the README by the observe command, in the UI next to observe, and in the MCP
+  `observe` tool's description.
   - **Verified (Factorio 2.1.23, plain headless save):** the first `/sc` is not run and its
-    RCON reply is empty (`""`). The warning text appears only in the server log; as observed
-    there (not recorded in the fixture): "Using Lua console commands will disable
-    achievements. Please repeat the command to proceed." So an empty reply to a `/sc` is the
-    only signal, and it is ambiguous with Lua that prints nothing: every gate query must
-    print something. Any second
-    `/sc` counts as the repeat: the same text, a different `/sc`, and the same text on a new
-    connection all run. A non-Lua command (`/version`) between them does not reset it.
-    Recorded in tests/fixtures/rcon_achievements.json; re-checked by tests.test_validator.AchievementsRepeat.
-  - **ghostwriter never turns achievements off; the player does (owner's decision).** There
-    is no confirm route. On `achievements_at_risk`, every adapter (UI, MCP, CLI) tells the
-    player in plain words that observing needs achievements off for this save, and that
-    they turn them off themselves by typing a harmless Lua command twice in the game
-    console (for example `/c game.print('ok')`). After that the game no longer warns, and
-    the service's `/sc` runs directly. The CLI says this instead of "unexpected reply".
-  - **Clearing the gate.** The block lifts only when the player says, in the UI or by
-    re-running the CLI, that they have done the console step. The next query is then sent
-    once; if it gets the warning again, the gate blocks again. Whether that query could
-    itself count as the repeat on a save the player didn't actually switch off depends on
-    the TO VERIFY above; the plan must settle it before the gate is built.
-  - **The MCP `observe` tool cannot clear the gate.** On that result, it tells the AI to ask
-    the player to do the console step.
+    RCON reply is empty (`""`). The warning text appears only in the server log: "Using Lua
+    console commands will disable achievements. Please repeat the command to proceed."
+    Any second `/sc` runs: the same text, a different `/sc`, and the same text on a new
+    connection. A non-Lua command (`/version`) between them does not reset it. Recorded in
+    tests/fixtures/rcon_achievements.json; re-checked by tests.test_validator.AchievementsRepeat.
+  - **So observe repeats a refused query once.** A `/sc` whose reply is exactly `""` is
+    sent once more; every observe query prints, so `""` only ever means "refused".
+  - **Fail closed (my call).** Any other reply to a Lua query that is not the expected
+    format (not JSON, or not an integer for `TICK`), or a second `""`, is an error with the
+    reply in plain words, not a crash. `TICK` goes through the same check instead of a bare
+    `int()` (tools/observe.py:130).
 
   A Lua-free companion mod was considered and dropped, because any non-vanilla mod also
   takes a save off the vanilla achievement list.
@@ -184,8 +157,8 @@ This project adds the long-running process that the UI and the AI talk to.
     (stops DNS rebinding).
   - **Origin check:** requests with an `Origin` that is not the service's own are refused.
   - **UI token:** the service makes a random token at start and gives it to the UI it
-    serves; every request that starts a build, cancels, observes, clears the achievements
-    gate or changes the RCON target must carry it.
+    serves; every request that starts a build, cancels, observes or changes the RCON
+    target must carry it.
     *(My call: which requests need it.)*
   - The MCP endpoint on the same port gets the same Host and Origin checks.
 - **Dependencies** are pinned in `requirements.txt` (draftsman 4.0.1, scipy). Adding the MCP
@@ -285,7 +258,7 @@ This project adds the long-running process that the UI and the AI talk to.
 - Jobs live in memory and are lost when the service stops. That is acceptable.
 - MCP tools and HTTP routes map one to one onto core functions. Suggested set: `items`
   (what can be planned), `estimate`, `build` / `job` / `cancel`, `validate`, `observe`.
-  Clearing the achievements gate is an HTTP route only, with no MCP tool. MCP `observe`
+  MCP `observe`
   results carry each suggestion's structured params (generator and params), not only the
   CLI command string, so the AI can pass them straight to `build`.
 

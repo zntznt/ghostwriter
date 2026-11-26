@@ -4,7 +4,7 @@
 
 **Goal:** `python -m tools.serve`, one long-running localhost process that offers estimates, build jobs, validation and observing over HTTP + JSON (for the UI) and MCP over streamable HTTP (for AI clients) on one port. The CLI stays as it is and uses the same core functions.
 
-**Architecture:** A core layer (`tools/core.py`, plus `generators/production.py` and `tools/observe.py`) of plain functions with JSON-ready inputs and outputs. It is extracted from `tools/bp.py` or new. A `tools/serve/` package holds the adapters and the process state: one Starlette app, built by the MCP SDK's `MCPServer.streamable_http_app()`, with the HTTP routes added through `custom_route` and an ASGI guard wrapped around everything. Estimates run on one estimate thread in the service, where the newest request wins. Builds and validation run in one long-lived `spawn` worker process, which is killed on cancel. Observe jobs run on threads in the service, so that the per-target RCON gate lives in the service's memory.
+**Architecture:** A core layer (`tools/core.py`, plus `generators/production.py` and `tools/observe.py`) of plain functions with JSON-ready inputs and outputs. It is extracted from `tools/bp.py` or new. A `tools/serve/` package holds the adapters and the process state: one Starlette app, built by the MCP SDK's `MCPServer.streamable_http_app()`, with the HTTP routes added through `custom_route` and an ASGI guard wrapped around everything. Estimates run on one estimate thread in the service, where the newest request wins. Builds and validation run in one long-lived `spawn` worker process, which is killed on cancel. Observe jobs run on threads in the service.
 
 **Tech Stack:** Python 3.13 (CI) and 3.14 (venv), Draftsman 4.0.1, scipy, `mcp==2.3.0` (brings starlette, uvicorn, anyio), unittest, the headless Factorio validator.
 
@@ -17,7 +17,7 @@
 - The CLI keeps running on its own and never calls the service. Its output stays byte-for-byte the same, except in three places: `rate` below `production.MIN_RATE` raises `ValueError` (it used to be a `ZeroDivisionError`); `observe` prints plain words instead of "unexpected reply"; a `ValueError` from a book's rows during `bp gen` now prints `error: ...` instead of a traceback.
 - ghostwriter never writes to the game. Lua is sent only as the fixed queries in `tools/observe.py` (`SNAPSHOT`, `STATUSES`, `TICK`, `RESEARCH`, plus the fixed probe and preamble from Task 11). No route or MCP tool takes Lua, console commands, free-form RCON text, or an RCON host, port or password.
 - The RCON password comes from `$GHOSTWRITER_RCON_PASSWORD` (which wins) or the service config. It is never logged and never returned. The config file is mode 0600.
-- These requests must carry the UI token (header `X-Ghostwriter-Token`): build, cancel, validate, observe, clearing the achievements gate, and changing the RCON target or password.
+- These requests must carry the UI token (header `X-Ghostwriter-Token`): build, cancel, validate, observe, and changing the RCON target or password.
 - Every request, `/mcp` included, passes the Host check (`127.0.0.1:<port>` or `localhost:<port>`) and the Origin check (no Origin, or `http://127.0.0.1:<port>`, or `http://localhost:<port>`).
 - Adapters never run a core call on the event loop. They go through `anyio.to_thread.run_sync`, the estimate thread, or the worker process.
 - Planning, sizing and rate math stay in core modules. Adapters only translate.
@@ -28,7 +28,7 @@
 
 ## Review Focus
 
-1. **UI and MCP observe one target at the same moment** on a save whose achievements are still on. Only one Lua query may reach the game before the block takes hold. The gate holds a per-target lock across send and reply check. Pinned in Task 11 (`test_two_observes_at_once_send_one_query`).
+1. **A refused query is retried forever** (a game that keeps answering `""`). `_query` repeats a refused `/sc` once, then fails. Pinned in Task 11 (`test_two_empty_replies_are_not_retried_forever`).
 2. **The memo serves stale ratings after `inserter_rates.json` or draftsman data change**, or after a test patches data. The key carries `production.data_key()`, and `production.clear_memo()` resets everything. Pinned in Task 6 (`test_the_key_follows_the_data_files`).
 3. **Build params arrive from JSON or MCP as strings** (`"rate": "5"`, `"oil": ""`). They must build exactly what the CLI builds from `rate=5 oil=` and hit the same remembered build. Pinned in Task 7 (`test_build_key_fills_defaults_and_casts`).
 4. **`validate` with a library entry like `../README.md` or an absolute path** must be refused before anything reads it. Pinned in Task 7 (`test_an_entry_outside_the_library_is_refused`).
@@ -38,7 +38,7 @@
 
 ### Task 1: Verify the achievements "repeat" semantics on a plain save (automated)
 
-The validator scenario skips the warning (validator/README.md:202), so this task probes a plain save. The gate in Task 11 is built from what this task records.
+The validator scenario skips the warning (validator/README.md:202), so this task probes a plain save. Task 11's retry rests on what this task records.
 
 **Files:**
 - Modify: `validator/server.py` (`Server.__init__`, `Server.__enter__`, new `plain_save`)
@@ -534,7 +534,7 @@ git commit -m "perf(production): remember row plans, ratings and areas, failures
   - `validate(job: str | None = None, entry: str | None = None) -> str`.
   - `get(id: str) -> dict`, returning `{"id", "kind", "state", "phase", "result", "error"}` without `_` keys. It raises `KeyError` for an unknown id.
   - `cancel(id: str) -> dict`.
-  States are `queued`, `running`, `done`, `failed` and `cancelled` (Task 13 adds `achievements_at_risk`).
+  States are `queued`, `running`, `done`, `failed` and `cancelled` .
 - Routes (all but GET need the token): `POST /api/build {"generator", "params", "validate"?}` → `{"job": id}`; `GET /api/jobs/{id}`; `POST /api/jobs/{id}/cancel`; `POST /api/validate {"job"? | "entry"?}` → `{"job": id}`. A `KeyError` gives 404 and a `ValueError` gives 400.
 
 - [ ] **Step 1: Write the failing tests**
@@ -741,6 +741,8 @@ git commit -m "feat(serve): MCP tools over streamable HTTP on the service's port
 
 ---
 
+> **Owner's decision (2026-11-26), overrides this task's text:** there is no `achievements_at_risk` state. `observe_target` returns `{"state": "done", "groups": [...]}`; a `NotRun` (after Task 11's single retry) becomes `ObserveError(UNEXPECTED + reply)`. Drop `ACHIEVEMENTS`, `WARNING_PREFIX` and the `warning` field, and any test asserting `achievements_at_risk`; keep fail-closed parsing, `NOT_LISTENING`, `WRONG_PASSWORD` and the CLI's plain-word errors.
+
 ### Task 10: Fail-closed reply parsing and plain-word RCON errors (core, used by the CLI)
 
 **Depends on:** Task 1 (the recorded warning) and Task 2 (the walkthrough copy).
@@ -832,98 +834,60 @@ git commit -m "fix(observe): treat any unexpected reply as not run and say what 
 
 ---
 
-### Task 11: The RCON gate, one per target
+### Task 11: Proceed past the achievements prompt (owner's decision, 2026-11-26)
 
-**Depends on:** Task 1's fixture. Read `repeat` first. The procedure this task builds is chosen from it as follows:
-
-| Outcome (fixture `repeat`) | What the gate does before the first Lua on each new connection | Constants |
-|---|---|---|
-| **C**: `different_command` false, `same_command_new_connection` false | Nothing. Every observe opens a new connection, and nothing is sent after a warning. | `PREAMBLE = None`, `NONCE_FIRST = False` |
-| **B**: `different_command` false, `same_command_new_connection` true | The first Lua on a connection gets a random block comment after `/sc ` (`/sc --[[<8 hex>]] ...`), so it never has the same text as a warned command, whether that came from this process, a re-run CLI, or the service. | `PREAMBLE = None`, `NONCE_FIRST = True` |
-| **A + reset**: `different_command` true, `non_lua_between_resets` true | Sends `fixture["non_lua"]` (`/version`, no Lua) on the connection before the first Lua, so that Lua is never the repeat. If achievements are still on, it gets the warning again and the gate blocks again. | `PREAMBLE = "/version"`, `NONCE_FIRST = False` |
-| **A without reset**, or `repeat` is `null` (Task 2 Step 4) | **STOP.** Any Lua after a warning could turn achievements off, and the CLI can't know about an earlier warning. Do not build clearing. Report to the owner with the fixture. The gate still blocks, but `clear` is not offered. | none |
+**Owner's decision:** a player who adds ghostwriter knows it takes their save off achievements; observing is expected to do that. There is no gate, no clear route and no `achievements_at_risk` state. Task 1 found that over RCON the refused first `/sc` replies `""` (the prompt shows only in the server log), and that any later `/sc` runs.
 
 **Files:**
-- Modify: `tools/observe.py` (`Gate`, `gate`, `GATES`, `PREAMBLE`, `NONCE_FIRST`; `_query` goes through the gate; `observe_target` checks the gate before connecting and blocks it on `NotRun`)
-- Test: `tests/test_tools.py` class `Gate`
+- Modify: `tools/observe.py` (`_query`)
+- Modify: `README.md` (one line by the observe command: "Observing a game sends Lua console commands, which turns that save's achievements off for good (a Factorio rule).")
+- Test: `tests/test_tools.py` class `AchievementsPrompt`
 
 **Interfaces:**
-- Consumes: `Rcon.host`, `Rcon.port` (Task 1), `NotRun`, `observe_target` (Task 10).
-- Produces: `class Gate` with `lock: threading.Lock`, `blocked: str | None` (the reply that blocked it), `_started: weakref.WeakSet`, and `clear() -> None`, which sets `blocked = None`.
-- Produces: `gate(host: str, port: int) -> Gate` (module-level `GATES: dict[tuple[str, int], Gate]`, created on first use).
-- `_query` holds `gate(rcon.host, rcon.port).lock` across: refuse if `blocked` (raise `NotRun(blocked)` without sending) → preamble or nonce on the connection's first Lua → send → parse. On `NotRun` it sets `blocked = reply` before releasing the lock.
-- `observe_target` returns `achievements_at_risk` straight from a blocked gate, before it opens any connection.
+- Consumes: `NotRun`, `observe_target` (Task 10), the fixture `tests/fixtures/rcon_achievements.json` (Task 1).
+- Produces: `_query` sends a `/sc` once more when its reply is exactly `""` (the refused-first-command reply), and only once per call. A second `""`, or any other unexpected reply, raises `NotRun` as Task 10 defines.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```python
-class Gate(unittest.TestCase):
-    def setUp(self):
-        observe.GATES.clear()
+class AchievementsPrompt(unittest.TestCase):
+    def test_a_refused_first_query_is_sent_again_once(self):
+        replies = iter(["", '{"tick": 1, "machines": []}'])
+        fake = FakeRcon("127.0.0.1", 27015, "pw", lambda t: next(replies))
+        self.assertEqual(observe._query(fake, observe.SNAPSHOT), {"tick": 1, "machines": []})
+        self.assertEqual(len([m for m in fake.sent if m.startswith("/sc")]), 2)
 
-    def test_after_a_warning_the_target_is_refused_without_connecting(self):
-        made = []
-        def rcon(h, p, pw):
-            made.append(FakeRcon(h, p, pw, lambda t: WARNING))
-            return made[-1]
-        with mock.patch.object(observe, "Rcon", rcon):
-            self.assertEqual(observe.observe_target("127.0.0.1", 27015, "pw", 1)["state"], "achievements_at_risk")
-            self.assertEqual(observe.observe_target("127.0.0.1", 27015, "pw", 1)["state"], "achievements_at_risk")
-        self.assertEqual(len(made), 1)
+    def test_two_empty_replies_are_not_retried_forever(self):
+        fake = FakeRcon("127.0.0.1", 27015, "pw", lambda t: "")
+        with self.assertRaises(observe.NotRun):
+            observe._query(fake, observe.SNAPSHOT)
+        self.assertEqual(len([m for m in fake.sent if m.startswith("/sc")]), 2)
 
-    def test_two_observes_at_once_send_one_query(self):
-        go, sent = threading.Event(), []
-        def reply(t):
-            sent.append(t)
-            go.wait(5)
-            return WARNING
-        with mock.patch.object(observe, "Rcon", lambda h, p, pw: FakeRcon(h, p, pw, reply)):
-            threads = [threading.Thread(target=observe.observe_target, args=("127.0.0.1", 27015, "pw", 1)) for _ in range(2)]
-            for t in threads: t.start()
-            time.sleep(0.2); go.set()
-            for t in threads: t.join(5)
-        self.assertEqual(len([t for t in sent if t.startswith("/sc")]), 1)
-
-    def test_another_target_is_not_blocked(self):
-        observe.gate("127.0.0.1", 27015).blocked = WARNING
-        self.assertIsNone(observe.gate("127.0.0.1", 27016).blocked)
-
-    def test_clearing_sends_the_next_query_once_and_a_new_warning_blocks_again(self):
-        observe.gate("127.0.0.1", 27015).blocked = WARNING
-        observe.gate("127.0.0.1", 27015).clear()
-        fakes = []
-        with mock.patch.object(observe, "Rcon", lambda h, p, pw: fakes.append(FakeRcon(h, p, pw, lambda t: WARNING)) or fakes[-1]):
-            self.assertEqual(observe.observe_target("127.0.0.1", 27015, "pw", 1)["state"], "achievements_at_risk")
-        self.assertEqual(len([t for t in fakes[0].sent if t.startswith("/sc")]), 1)
-        self.assertIsNotNone(observe.gate("127.0.0.1", 27015).blocked)
-
-    def test_the_gate_follows_the_recorded_repeat_semantics(self):
-        repeat = json.loads((FIXTURES / "rcon_achievements.json").read_text())["repeat"]
-        expected = ((None, False) if not repeat["different_command"] and not repeat["same_command_new_connection"]
-                    else (None, True) if not repeat["different_command"]
-                    else ("/version", False))
-        self.assertEqual((observe.PREAMBLE, observe.NONCE_FIRST), expected)
-        # and on a fresh FakeRcon: the first message is PREAMBLE when set; with NONCE_FIRST two
-        # connections' first Lua texts differ; later Lua on a connection is the plain query.
+    def test_the_recorded_prompt_is_an_empty_reply(self):
+        # The retry rests on this; Task 1's probe re-checks it against the game.
+        path = FIXTURES / "rcon_achievements.json"
+        if not path.exists():
+            self.skipTest("no recorded achievements prompt")
+        self.assertEqual(json.loads(path.read_text())["warning"], "")
 ```
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `.venv/bin/python -m unittest tests.test_tools.Gate -v`
-Expected: FAIL (`AttributeError: ... GATES`).
+Run: `.venv/bin/python -m unittest tests.test_tools.AchievementsPrompt -v`
+Expected: FAIL (one `/sc` sent, `NotRun` raised on the first `""`).
 
-- [ ] **Step 3: Implement the gate for the outcome the fixture recorded**
+- [ ] **Step 3: Implement the single retry in `_query`** (TICK goes through the same path)
 
 - [ ] **Step 4: Run them and the observer's tests**
 
-Run: `.venv/bin/python -m unittest tests.test_tools.Gate tests.test_tools.ObserveReplies tests.test_tools.Observe -v && .venv/bin/python -m unittest tests.test_validator -k observer -v`
+Run: `.venv/bin/python -m unittest tests.test_tools.AchievementsPrompt tests.test_tools.ObserveReplies tests.test_tools.Observe -v`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add tools/observe.py tests/test_tools.py
-git commit -m "feat(observe): one RCON gate per target that blocks Lua after an achievements warning"
+git add tools/observe.py tests/test_tools.py README.md
+git commit -m "feat(observe): repeat a query the achievements prompt refused"
 ```
 
 ---
@@ -998,9 +962,9 @@ git commit -m "feat(serve): one configured RCON target, its password kept to the
 
 ---
 
-### Task 13: Observe as a job (HTTP and MCP), and clearing the gate (HTTP only)
+### Task 13: Observe as a job (HTTP and MCP)
 
-**Depends on:** Tasks 10-12. If Task 11 stopped at "A without reset", leave out the clear route and its test, and say so in the commit.
+**Depends on:** Tasks 10-12. **Owner's decision (2026-11-26):** no gate, no clear route, no `achievements_at_risk` state (see Task 11). Leave out everything below that mentions clearing, the gate or `achievements_at_risk`; the MCP `observe` description says once that observing turns the save's achievements off.
 
 **Files:**
 - Modify: `tools/serve/jobs.py` (`Jobs.observe`)
