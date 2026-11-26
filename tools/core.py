@@ -1,0 +1,156 @@
+"""The CLI's build, check and validate sequences, without printing or exiting:
+shared by tools.bp and the service."""
+
+import importlib
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from tools.check import check
+from tools.codec import decode, read_input
+from tools.library import load_book
+from validator.circuit import run_circuit_tests
+from validator.flow import run_flow_tests
+from validator.server import Server
+from validator.tests_file import Tests, library_tests, load_tests, tests_path
+from validator.validate import validate as validate_blueprint
+
+ROOT = Path(__file__).resolve().parent.parent
+LIBRARY = ROOT / "library"
+
+
+def cast(value):
+    """A str param as int, else float, else itself; other values unchanged."""
+    if not isinstance(value, str):
+        return value
+    for to in (int, float):
+        try:
+            return to(value)
+        except ValueError:
+            pass
+    return value
+
+
+def param(text: str) -> tuple[str, object]:
+    key, _, value = text.partition("=")
+    return key, cast(value)
+
+
+def has_errors(problems: list[str]) -> bool:
+    return any(p.split("] ")[-1].startswith("error") for p in problems)
+
+
+@dataclass
+class Generated:
+    data: dict
+    problems: list[str]
+    items: list[tuple]  # (label, data, circuit, flow), as bp._validate takes them
+    tested: dict  # child index (None: the blueprint) -> (circuit, flow), as file_tested takes it
+
+
+def generator_tests(module, params, blueprint, data) -> tuple:
+    """(circuit, flow) for validate from a generator's circuit_tests() and flow_tests()."""
+    if "blueprint" not in data:
+        return None, None
+    ids = {e.id: n for n, e in enumerate(blueprint.entities, start=1) if e.id}
+    circuit = (module.circuit_tests(**params), ids) if hasattr(module, "circuit_tests") else None
+    flow = (module.flow_tests(**params), ids) if hasattr(module, "flow_tests") else None
+    return circuit, flow
+
+
+def gen(name: str, params: dict, chain: bool = False) -> Generated:
+    """Build generators.NAME, check it and collect its tests (and, with chain, the
+    book's chain test). A ValueError from the generator propagates."""
+    module = importlib.import_module(f"generators.{name}")
+    params = {k: cast(v) for k, v in params.items()}
+    with warnings.catch_warnings():
+        # check() below re-detects these from the output and reports them once.
+        warnings.simplefilter("ignore")
+        blueprint = module.build(**params)
+        data = blueprint.to_dict()
+    problems = check(data)
+    if has_errors(problems):
+        return Generated(data, problems, [], {})
+    items = [("", data, *generator_tests(module, params, blueprint, data))]
+    tested = {None: items[0][2:]}
+    if hasattr(module, "parts"):
+        # A book of other generators' blueprints: each child runs its own tests.
+        # Identical rows are tested once; validating the book builds them all.
+        children = {c["index"]: c for c in data["blueprint_book"]["blueprints"]}
+        seen = set()
+        for i, (part_name, part_params) in enumerate(module.parts(**params)):
+            key = (part_name, tuple(sorted(part_params.items())))
+            if key in seen:
+                continue
+            seen.add(key)
+            part = importlib.import_module(f"generators.{part_name}")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                part_bp = part.build(**part_params)
+            child = {k: v for k, v in children[i].items() if k != "index"}
+            label = f"{i}: {child['blueprint'].get('label', part_name)}"
+            items.append((label, child, *generator_tests(part, part_params, part_bp, child)))
+            tested[i] = items[-1][2:]
+    if chain and hasattr(module, "chain_tests"):
+        # The whole book run as one: each row's products feed the rows that use them.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            chain_data, flows = module.chain_tests(**params)
+        items.append(("chain", chain_data, None, (flows, {})))
+    return Generated(data, problems, items, tested)
+
+
+def measured_text(case, measured) -> str:
+    """A case's name, and for flow cases what its passing window measured."""
+    if measured is None or not measured.windows:
+        return case.name
+    window = measured.windows[(measured.passed or len(measured.windows)) - 1]
+    rates = ", ".join(f"{window.get(k, 0):.3g} {k}/s" for k in case.expect)
+    return f"{case.name}: measured {rates}" + (f" in window {measured.passed}" if (measured.passed or 1) > 1 else "")
+
+
+def validate(items: list[tuple], factorio: str | None = None) -> Iterator[dict]:
+    """In one server session, yield {"version"}, then a report per (label, data,
+    circuit, flow) item, circuit and flow being None or (cases, ids)."""
+    with Server(factorio) as server:
+        yield {"version": server.version}
+        for label, data, circuit, flow in items:
+            report = validate_blueprint(server, data)
+            tests = []
+            for kind, spec, run in (("circuit", circuit, run_circuit_tests), ("flow", flow, run_flow_tests)):
+                if spec and report.ok:
+                    cases, ids = spec
+                    measured = run(server, data, cases, ids, report)
+                    if report.ok:
+                        tests.append({"kind": kind, "cases": [
+                            measured_text(c, m) for c, m in zip(cases, measured or [None] * len(cases))]})
+            yield {"label": label, "ok": report.ok, "tests": tests, "lines": report.lines()}
+
+
+def _split(tests: Tests) -> tuple:
+    """(circuit, flow) arguments for validate."""
+    return ((tests.cases, tests.ids) if tests.cases else None,
+            (tests.flows, tests.ids) if tests.flows else None)
+
+
+def library_items(srcs: list[str]) -> list[tuple]:
+    """(label, data, circuit, flow) for each src: a library folder (the book and
+    each tested child), a blueprint file with its sibling tests, or a string.
+    ValueError for bad tests files."""
+    items = []
+    for i, src in enumerate(srcs):
+        path = Path(src)
+        if path.is_dir():
+            items.append((src, load_book(path), None, None))
+            # Circuit and flow tests run on single blueprints: each tested child on its own.
+            for label, data, tests in library_tests(path):
+                items.append((f"{src}/{label}", data, *_split(tests)))
+        else:
+            label = src if path.is_file() else f"#{i + 1}"
+            data = decode(read_input(src))
+            tests = Tests()
+            if path.is_file() and tests_path(path).is_file():
+                tests = load_tests(tests_path(path), data)
+            items.append((label if len(srcs) > 1 else "", data, *_split(tests)))
+    return items

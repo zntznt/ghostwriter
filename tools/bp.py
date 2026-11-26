@@ -44,24 +44,21 @@ import sys
 import warnings
 from pathlib import Path
 
+from tools import core
 from tools.check import check
 from tools.codec import decode, dump_json, encode, read_input
+from tools.core import LIBRARY, has_errors
 from tools.library import is_entry, load_book, save
-from validator.circuit import run_circuit_tests
-from validator.flow import run_flow_tests
-from validator.tests_file import Tests, dump_tests, library_tests, load_tests, tests_path
+from validator.tests_file import Tests, dump_tests, tests_path
 from validator.server import Server
 from validator.validate import validate
-
-ROOT = Path(__file__).resolve().parent.parent
-LIBRARY = ROOT / "library"
 
 
 def _report(problems: list[str]) -> bool:
     """Print problems to stderr; True if any is an error."""
     for p in problems:
         print(p, file=sys.stderr)
-    return any(p.split("] ")[-1].startswith("error") for p in problems)
+    return has_errors(problems)
 
 
 def cmd_decode(args):
@@ -101,50 +98,20 @@ def cmd_book(args):
 
 
 def cmd_gen(args):
-    module = importlib.import_module(f"generators.{args.name}")
     params = dict(_param(p) for p in args.params)
-    with warnings.catch_warnings():
-        # check() below re-detects these from the output and reports them once.
-        warnings.simplefilter("ignore")
-        try:
-            blueprint = module.build(**params)
-        except ValueError as e:  # a generator saying these parameters can't work, and why
-            sys.exit(f"error: {e}")
-        data = blueprint.to_dict()
-    if _report(check(data)):
+    try:
+        g = core.gen(args.name, params, chain=args.validate)
+    except ValueError as e:  # a generator saying these parameters can't work, and why
+        sys.exit(f"error: {e}")
+    if _report(g.problems):
         sys.exit(1)
-    items = [("", data, *_generator_tests(module, params, blueprint, data))]
-    tested = {None: items[0][2:]}  # child index (None: the blueprint itself) -> (circuit, flow), for --save
-    if hasattr(module, "parts"):
-        # A book of other generators' blueprints: each child runs its own tests.
-        # Identical rows are tested once; validating the book builds them all.
-        children = {c["index"]: c for c in data["blueprint_book"]["blueprints"]}
-        seen = set()
-        for i, (name, part_params) in enumerate(module.parts(**params)):
-            key = (name, tuple(sorted(part_params.items())))
-            if key in seen:
-                continue
-            seen.add(key)
-            part = importlib.import_module(f"generators.{name}")
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                part_bp = part.build(**part_params)
-            child = {k: v for k, v in children[i].items() if k != "index"}
-            label = f"{i}: {child['blueprint'].get('label', name)}"
-            items.append((label, child, *_generator_tests(part, part_params, part_bp, child)))
-            tested[i] = items[-1][2:]
-    if args.validate and hasattr(module, "chain_tests"):
-        # The whole book run as one: each row's products feed the rows that use them.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            chain, flows = module.chain_tests(**params)
-        items.append(("chain", chain, None, (flows, {})))
-    if args.validate and not _validate(items, args.factorio):
+    data = g.data
+    if args.validate and not _validate(g.items, args.factorio):
         sys.exit(1)
     if args.save:
         # ponytail: the chain test isn't filed; its blueprint (every row side by side) isn't in the book.
         command = " ".join(["bp gen", args.name, *args.params, "--validate --save", args.save])
-        for path in file_tested(data, LIBRARY / args.save, tested, command):
+        for path in file_tested(data, LIBRARY / args.save, g.tested, command):
             print(f"filed {path}", file=sys.stderr)
     sys.stdout.write(dump_json(data) if args.json else encode(data) + "\n")
 
@@ -169,47 +136,13 @@ def file_tested(data: dict, folder: Path, tested: dict, command: str) -> list[Pa
     return written
 
 
-def _generator_tests(module, params, blueprint, data) -> tuple:
-    """(circuit, flow) for _validate from a generator's circuit_tests() and flow_tests()."""
-    if "blueprint" not in data:
-        return None, None
-    ids = {e.id: n for n, e in enumerate(blueprint.entities, start=1) if e.id}
-    circuit = (module.circuit_tests(**params), ids) if hasattr(module, "circuit_tests") else None
-    flow = (module.flow_tests(**params), ids) if hasattr(module, "flow_tests") else None
-    return circuit, flow
-
-
 def cmd_validate(args):
-    items = []
-    for i, src in enumerate(args.src):
-        path = Path(src)
-        if path.is_dir():
-            items.append((src, load_book(path), None, None))
-            # Circuit and flow tests run on single blueprints: each tested child on its own.
-            try:
-                tested = library_tests(path)
-            except ValueError as e:
-                sys.exit(f"error: {e}")
-            for label, data, tests in tested:
-                items.append((f"{src}/{label}", data, *_split(tests)))
-        else:
-            label = src if path.is_file() else f"#{i + 1}"
-            data = decode(read_input(src))
-            tests = Tests()
-            if path.is_file() and tests_path(path).is_file():
-                try:
-                    tests = load_tests(tests_path(path), data)
-                except ValueError as e:
-                    sys.exit(f"error: {e}")
-            items.append((label if len(args.src) > 1 else "", data, *_split(tests)))
+    try:
+        items = core.library_items(args.src)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
     if not _validate(items, args.factorio):
         sys.exit(1)
-
-
-def _split(tests: Tests) -> tuple:
-    """(circuit, flow) arguments for _validate."""
-    return ((tests.cases, tests.ids) if tests.cases else None,
-            (tests.flows, tests.ids) if tests.flows else None)
 
 
 def _validate(items: list[tuple], factorio: str | None) -> bool:
@@ -217,32 +150,19 @@ def _validate(items: list[tuple], factorio: str | None) -> bool:
     circuit and flow are None or (cases, ids) for run_circuit_tests and
     run_flow_tests; print a report; True if all pass."""
     all_ok = True
-    with Server(factorio) as server:
-        print(f"validating in Factorio {server.version}", file=sys.stderr)
-        for label, data, circuit, flow in items:
-            report = validate(server, data)
-            for kind, tests, run in (("circuit", circuit, run_circuit_tests), ("flow", flow, run_flow_tests)):
-                if tests and report.ok:
-                    cases, ids = tests
-                    measured = run(server, data, cases, ids, report)
-                    if report.ok:
-                        names = "; ".join(_measured_text(c, m) for c, m in zip(cases, measured or [None] * len(cases)))
-                        print(f"{label + ': ' if label else ''}{kind}: {len(cases)} cases pass ({names})", file=sys.stderr)
-            prefix = f"{label}: " if label else ""
-            for line in report.lines():
-                print(prefix + line, file=sys.stderr)
-            print(prefix + ("pass" if report.ok else "FAIL"), file=sys.stderr)
-            all_ok &= report.ok
+    for r in core.validate(items, factorio):
+        if "version" in r:
+            print(f"validating in Factorio {r['version']}", file=sys.stderr)
+            continue
+        label = r["label"]
+        prefix = f"{label}: " if label else ""
+        for t in r["tests"]:
+            print(f"{prefix}{t['kind']}: {len(t['cases'])} cases pass ({'; '.join(t['cases'])})", file=sys.stderr)
+        for line in r["lines"]:
+            print(prefix + line, file=sys.stderr)
+        print(prefix + ("pass" if r["ok"] else "FAIL"), file=sys.stderr)
+        all_ok &= r["ok"]
     return all_ok
-
-
-def _measured_text(case, measured) -> str:
-    """A case's name, and for flow cases what its passing window measured."""
-    if measured is None or not measured.windows:
-        return case.name
-    window = measured.windows[(measured.passed or len(measured.windows)) - 1]
-    rates = ", ".join(f"{window.get(k, 0):.3g} {k}/s" for k in case.expect)
-    return f"{case.name}: measured {rates}" + (f" in window {measured.passed}" if (measured.passed or 1) > 1 else "")
 
 
 def cmd_fly(args):
@@ -328,14 +248,7 @@ def cmd_plan(args):
         sys.exit(1)
 
 
-def _param(text: str):
-    key, _, value = text.partition("=")
-    for cast in (int, float):
-        try:
-            return key, cast(value)
-        except ValueError:
-            pass
-    return key, value
+_param = core.param
 
 
 def main(argv=None):
