@@ -18,6 +18,7 @@ class RconError(RuntimeError):
 
 class Rcon:
     def __init__(self, host: str, port: int, password: str, timeout: float = 120):
+        self.host, self.port = host, port
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self._id = 0
         self._send(AUTH, password)

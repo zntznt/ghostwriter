@@ -12,7 +12,7 @@ from draftsman.blueprintable import Blueprint
 from draftsman.constants import Direction
 from draftsman.entity import new_entity
 
-from tests.test_tools import GAME_21, HANDOFF, generated, make_book
+from tests.test_tools import FIXTURES, GAME_21, HANDOFF, generated, make_book
 from generators import (assembly_row, cell, crusher_row, factory, fluid_block, fluid_row, gated_requester, platform,
                         production, recycler_row, smelting_column)
 from tools.codec import decode, encode
@@ -1549,3 +1549,13 @@ class Validator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(locate() or os.environ.get("GHOSTWRITER_REQUIRE_FACTORIO"),
+                     "no Factorio executable (run `python -m validator.fetch`)")
+class AchievementsRepeat(unittest.TestCase):
+    def test_the_game_still_answers_as_recorded(self):
+        # The RCON gate (tools/observe.py) is built on this; a new game version must re-record it.
+        recorded = json.loads((FIXTURES / "rcon_achievements.json").read_text())
+        from validator.achievements import probe
+        self.assertEqual(probe(), recorded)

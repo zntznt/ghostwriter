@@ -135,8 +135,12 @@ This project adds the long-running process that the UI and the AI talk to.
     Lua to that target, from any adapter, without sending it, until the gate is cleared (below).
     This short-lived block in memory is the one piece of state "the service stores no
     state" has to allow.
-  - **TO VERIFY:** on a plain save, whether a different `/sc`, or the same `/sc` on a new
-    connection, counts as the repeat.
+  - **Verified (Factorio 2.1.23, plain headless save):** the first `/sc` is not run and its
+    RCON reply is empty (`""`); the warning goes only to the server log ("Using Lua console
+    commands will disable achievements. Please repeat the command to proceed."). Any second
+    `/sc` counts as the repeat: the same text, a different `/sc`, and the same text on a new
+    connection all run. A non-Lua command (`/version`) between them does not reset it.
+    Recorded in tests/fixtures/rcon_achievements.json; re-checked by tests.test_validator.AchievementsRepeat.
   - **ghostwriter never turns achievements off; the player does (owner's decision).** There
     is no confirm route. On `achievements_at_risk`, every adapter (UI, MCP, CLI) tells the
     player in plain words that observing needs achievements off for this save, and that

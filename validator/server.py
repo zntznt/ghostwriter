@@ -29,16 +29,20 @@ class ServerError(RuntimeError):
 
 
 class Server:
-    def __init__(self, factorio: str | None = None, startup_timeout: float = 180):
+    def __init__(self, factorio: str | None = None, startup_timeout: float = 180, save: Path | None = None):
         self.exe = find_factorio(factorio)
         self.startup_timeout = startup_timeout
+        self.save = save  # a plain save instead of the scenario: no remote interface, no /sc at startup
 
     def __enter__(self) -> "Server":
         self.dir = Path(tempfile.mkdtemp(prefix="ghostwriter-validator-"))
-        shutil.copytree(SCENARIO, self.dir / "scenarios" / "ghostwriter")
-        (self.dir / "config.ini").write_text(
-            f"[path]\nread-data={data_dir(self.exe)}\nwrite-data={self.dir}\n"
-        )
+        _write_config(self.dir, self.exe)
+        if self.save:
+            shutil.copy(self.save, self.dir / "plain.zip")
+            start = ["--start-server", str(self.dir / "plain.zip")]
+        else:
+            shutil.copytree(SCENARIO, self.dir / "scenarios" / "ghostwriter")
+            start = ["--start-server-load-scenario", "ghostwriter"]
         # With no players connected a server pauses by default; circuit tests
         # need it to tick. The server wants every key, so start from the
         # example it ships with. Keep it off the LAN/public lists.
@@ -53,7 +57,7 @@ class Server:
             self.proc = subprocess.Popen(
                 [
                     str(self.exe), "--config", str(self.dir / "config.ini"),
-                    "--start-server-load-scenario", "ghostwriter",
+                    *start,
                     "--server-settings", str(self.dir / "server-settings.json"),
                     "--port", str(_free_port(socket.SOCK_DGRAM)),
                     "--rcon-port", str(rcon_port), "--rcon-password", PASSWORD,
@@ -70,7 +74,8 @@ class Server:
                 self.proc.wait()
         try:
             self.rcon = Rcon("127.0.0.1", rcon_port, PASSWORD)
-            self.version = self.command('/sc remote.call("ghostwriter", "version")').strip()
+            self.version = self.command("/version" if self.save
+                                        else '/sc remote.call("ghostwriter", "version")').strip()
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -112,6 +117,22 @@ class Server:
                 raise ServerError(f"server exited {self.proc.returncode}:\n{log[-3000:]}")
             time.sleep(0.25)
         raise ServerError(f"server not ready after {self.startup_timeout}s:\n{log[-3000:]}")
+
+
+def _write_config(directory: Path, exe: Path):
+    (directory / "config.ini").write_text(
+        f"[path]\nread-data={data_dir(exe)}\nwrite-data={directory}\n"
+    )
+
+
+def plain_save(dest: Path, factorio: str | None = None) -> Path:
+    """Create a default save (no scenario, no mods) at dest."""
+    exe = find_factorio(factorio)
+    with tempfile.TemporaryDirectory(prefix="ghostwriter-save-") as tmp:
+        _write_config(Path(tmp), exe)
+        subprocess.run([str(exe), "--config", f"{tmp}/config.ini", "--create", str(dest)],
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    return dest
 
 
 def _free_port(kind: int) -> int:

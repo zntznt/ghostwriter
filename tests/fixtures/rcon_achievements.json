@@ -1,0 +1,11 @@
+{
+  "factorio": "2.1.23",
+  "warning": "",
+  "repeat": {
+    "same_command": true,
+    "different_command": true,
+    "same_command_new_connection": true,
+    "non_lua_between_resets": false
+  },
+  "non_lua": "/version"
+}
