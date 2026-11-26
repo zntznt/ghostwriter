@@ -52,5 +52,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = probe()
     print(json.dumps(result, indent=2))
-    if args.write and result["warning"].strip() != "ghostwriter-a":
+    if args.write:
+        if not result["repeat"]["same_command"]:
+            raise SystemExit(f"not writing {args.write}: the same /sc did not run on the repeat, "
+                             "which contradicts the game's prompt")
         args.write.write_text(json.dumps(result, indent=2) + "\n")

@@ -121,12 +121,12 @@ This project adds the long-running process that the UI and the AI talk to.
   state. *(My call.)*
   - **The service recognizes that warning reply** on every query. It never repeats the
     command on its own; instead it returns a distinct `achievements_at_risk` result.
-  - **Fail closed (my call).** The repo has no recorded example of the warning, only the
-    paraphrase at validator/README.md:202. So any reply to a Lua query that is not the
+  - **Fail closed (my call).** Over RCON the warning has no reply text (see the Verified
+    bullet below): the refused `/sc` answers the empty string. So any reply to a Lua query that is not the
     expected format (not JSON, or not an integer for `TICK`) means "not run, block this
     target", not only the exact warning text. `TICK` goes through the same check instead
-    of a bare `int()` (tools/observe.py:130). The real reply from a plain save is recorded
-    into a test fixture for the RCON fake.
+    of a bare `int()` (tools/observe.py:130). The fixture holds `""` as the warning reply; the
+    warning text appears only in the server log.
   - **One RCON gate per target (my call).** The game runs the next `/sc` it gets after
     the warning, whoever sends it: an AI retrying `observe`, a second UI click, UI and MCP
     observing at once, or the CLI run again would turn achievements off with no
@@ -136,8 +136,11 @@ This project adds the long-running process that the UI and the AI talk to.
     This short-lived block in memory is the one piece of state "the service stores no
     state" has to allow.
   - **Verified (Factorio 2.1.23, plain headless save):** the first `/sc` is not run and its
-    RCON reply is empty (`""`); the warning goes only to the server log ("Using Lua console
-    commands will disable achievements. Please repeat the command to proceed."). Any second
+    RCON reply is empty (`""`). The warning text appears only in the server log; as observed
+    there (not recorded in the fixture): "Using Lua console commands will disable
+    achievements. Please repeat the command to proceed." So an empty reply to a `/sc` is the
+    only signal, and it is ambiguous with Lua that prints nothing: every gate query must
+    print something. Any second
     `/sc` counts as the repeat: the same text, a different `/sc`, and the same text on a new
     connection all run. A non-Lua command (`/version`) between them does not reset it.
     Recorded in tests/fixtures/rcon_achievements.json; re-checked by tests.test_validator.AchievementsRepeat.

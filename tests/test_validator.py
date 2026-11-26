@@ -1547,15 +1547,18 @@ class Validator(unittest.TestCase):
         self.assertAlmostEqual(short.rate("iron-plate"), 1.25, delta=0.03 * 1.25)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @unittest.skipUnless(locate() or os.environ.get("GHOSTWRITER_REQUIRE_FACTORIO"),
                      "no Factorio executable (run `python -m validator.fetch`)")
 class AchievementsRepeat(unittest.TestCase):
     def test_the_game_still_answers_as_recorded(self):
         # The RCON gate (tools/observe.py) is built on this; a new game version must re-record it.
-        recorded = json.loads((FIXTURES / "rcon_achievements.json").read_text())
+        path = FIXTURES / "rcon_achievements.json"
+        if not path.exists():
+            self.skipTest("no recorded reply (tests/fixtures/rcon_achievements.json)")
+        recorded = json.loads(path.read_text())
         from validator.achievements import probe
         self.assertEqual(probe(), recorded)
+
+
+if __name__ == "__main__":
+    unittest.main()
