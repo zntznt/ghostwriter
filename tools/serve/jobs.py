@@ -1,10 +1,10 @@
 """Build and validate jobs, one at a time in queue order on the build worker; finished
-builds remembered by their settings."""
+builds remembered by their settings. Observe jobs each run on their own thread."""
 import queue
 import threading
 import uuid
 
-from tools import core
+from tools import core, observe
 from tools.serve.worker import BuildWorker, Cancelled, JobFailed
 
 
@@ -44,6 +44,46 @@ class Jobs:
             items = source["result"]["_items"]
         return self._add("validate", {"op": "validate", "items": items}, None)
 
+    def observe(self, host: str, port: int, password: str, seconds: float = 30, area=None, suggest: int = 0,
+                target: str = "actual", belt: str = "turbo-transport-belt", research: str = "auto") -> str:
+        """Watch the game at host:port for `seconds` on a thread of its own; cancel closes its connection."""
+        def number(v):
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+        if not number(seconds) or not seconds > 0:
+            raise ValueError("seconds is a number above 0")
+        if isinstance(suggest, bool) or not isinstance(suggest, int) or suggest < 0:
+            raise ValueError("suggest is a whole number from 0")
+        if not all(isinstance(v, str) for v in (target, belt, research)):
+            raise ValueError("target, belt and research are text")
+        if area is not None and not (isinstance(area, list) and len(area) == 4 and all(map(number, area))):
+            raise ValueError("area is [x1, y1, x2, y2]")
+        id = self._add("observe", None, None, state="running")
+        with self._lock:
+            job = self._jobs[id]
+            job["thread"] = threading.Thread(
+                target=self._observe, name="ghostwriter-observe", daemon=True,
+                args=(job, host, port, password),
+                kwargs=dict(seconds=seconds, area=area, suggest=suggest, target=target, belt=belt, research=research))
+            job["thread"].start()
+        return id
+
+    def _observe(self, job, *args, **kwargs):
+        def opened(rcon):
+            with self._lock:
+                job["rcon"] = rcon
+                if job["state"] != "running":  # cancelled while connecting
+                    rcon.close()
+
+        try:
+            result, error = observe.observe_target(*args, opened=opened, **kwargs), None
+        except Exception as e:  # ObserveError's plain words; anything else (a stuck game, a NotRun) by its text
+            result, error = None, str(e)
+        with self._lock:
+            job["rcon"] = None
+            if job["state"] == "running":  # else cancel() closed the connection and set the state
+                job["state"], job["result"], job["error"] = ("done", result, None) if error is None else ("failed", None, error)
+
     def get(self, id: str) -> dict:
         with self._lock:
             job = self._jobs[id]
@@ -54,23 +94,35 @@ class Jobs:
         with self._lock:
             job = self._jobs[id]
             if job["state"] in ("queued", "running"):
-                if job["state"] == "running":
+                if job["kind"] == "observe":
+                    # shortcut: a reply already on its way finishes before the thread sees the closed socket;
+                    # shut the socket down first if a stuck game must stop the thread at once.
+                    if job["rcon"] is not None:
+                        job["rcon"].close()
+                elif job["state"] == "running":
                     self._worker.kill()
                 job["state"] = "cancelled"
         return self.get(id)
 
     def close(self) -> None:
         with self._lock:
+            ids = [id for id, job in self._jobs.items() if job["thread"] and job["state"] == "running"]
+            threads = [self._jobs[id]["thread"] for id in ids]
             for job in self._jobs.values():
                 if job["state"] == "queued":
                     job["state"] = "cancelled"
+        for id in ids:
+            self.cancel(id)
         self._queue.put(None)
         self._worker.kill()
         self._thread.join(10)
+        for thread in threads:
+            thread.join(10)
 
     def _add(self, kind, task, key, state="queued", result=None) -> str:
         id = uuid.uuid4().hex
-        job = {"kind": kind, "state": state, "phase": None, "result": result, "error": None, "task": task, "key": key}
+        job = {"kind": kind, "state": state, "phase": None, "result": result, "error": None, "task": task, "key": key,
+               "rcon": None, "thread": None}  # an observe job's connection and thread
         with self._lock:
             self._jobs[id] = job
         if state == "queued":

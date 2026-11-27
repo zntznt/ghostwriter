@@ -25,6 +25,7 @@ from tools.serve.jobs import Jobs
 from validator.server import _free_port
 from tools.codec import encode
 from validator.validate import Report
+from tests import test_tools  # the module, so its TestCases aren't collected here too
 
 
 class FakeServer:
@@ -383,6 +384,20 @@ class Http(unittest.TestCase):
                 self.assertNotIn("70000", json.dumps(answer))
                 self.assertNotIn("12345678", json.dumps(answer))
 
+    def test_observe_needs_the_token_and_takes_no_target(self):
+        self.assertEqual(request(self.port, "POST", "/api/observe", {})[0], 403)
+        with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "pw"}):
+            status, body = request(self.port, "POST", "/api/observe", {"host": "evil.example"},
+                                   headers={"X-Ghostwriter-Token": self.service.token})
+        self.assertEqual(status, 400)
+        self.assertIn("host", body["error"])
+
+    def test_observe_without_a_password_says_how_to_set_one(self):
+        config.save(dict(config.DEFAULT))
+        status, body = request(self.port, "POST", "/api/observe", {}, headers={"X-Ghostwriter-Token": self.service.token})
+        self.assertEqual((status, body["error"]),
+                         (400, "no RCON password set: set GHOSTWRITER_RCON_PASSWORD or the service's password"))
+
 
 class Mcp(unittest.TestCase):
     @classmethod
@@ -402,7 +417,7 @@ class Mcp(unittest.TestCase):
 
     def test_the_tools_answer_like_the_http_routes(self):
         tools = {t["name"] for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
-        self.assertEqual(tools, {"items", "estimate", "build", "job", "cancel", "validate"})
+        self.assertEqual(tools, {"items", "estimate", "build", "job", "cancel", "validate", "observe"})
         got = self.call("estimate", params={"item": "electronic-circuit", "rate": 5})
         self.assertEqual(got["structuredContent"]["power"], core.estimate({"item": "electronic-circuit", "rate": 5})["power"])
         self.assertEqual(self.call("items")["structuredContent"]["result"], list(core.items()))
@@ -423,7 +438,7 @@ class Mcp(unittest.TestCase):
         status, body = request(self.port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                                headers={**old, "MCP-Protocol-Version": "2025-06-18"})
         self.assertEqual(status, 200)
-        self.assertEqual({t["name"] for t in body["result"]["tools"]}, {"items", "estimate", "build", "job", "cancel", "validate"})
+        self.assertEqual({t["name"] for t in body["result"]["tools"]}, {"items", "estimate", "build", "job", "cancel", "validate", "observe"})
 
     def test_a_build_runs_as_a_job_without_a_token(self):
         started = self.call("build", generator="production", params={"item": "iron-gear-wheel", "rate": 1})
@@ -447,6 +462,16 @@ class Mcp(unittest.TestCase):
         got = self.call("validate", job=done["id"])
         self.assertIn("job", got["structuredContent"])
         self.call("cancel", id=got["structuredContent"]["job"])
+
+    def test_mcp_observe_takes_no_target_and_cannot_clear(self):
+        tools = {t["name"]: t for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
+        self.assertNotIn("clear", " ".join(tools))
+        self.assertFalse({"host", "port", "password"} & set(tools["observe"]["inputSchema"]["properties"]))
+        self.assertIn("achievements off", tools["observe"]["description"])
+        config.save(dict(config.DEFAULT))
+        got = self.call("observe")
+        self.assertTrue(got["isError"])
+        self.assertIn("no RCON password set", got["content"][0]["text"])
 
     def test_the_descriptions_say_what_an_estimate_is(self):
         tools = {t["name"]: t["description"] for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
@@ -556,6 +581,71 @@ def wait(jobs, job_id, until=("done", "failed", "cancelled"), timeout=180) -> di
             raise AssertionError(f"job still {job['state']} after {timeout} s: {job}")
         time.sleep(0.05)
     return job
+
+
+class ClosableRcon(test_tools.FakeRcon):
+    """A FakeRcon that fails once closed, as a socket does."""
+
+    def command(self, text):
+        if getattr(self, "closed", False):
+            raise OSError("closed")
+        return super().command(text)
+
+    def close(self):
+        self.closed = True
+
+
+def observe_threads():
+    return [t for t in threading.enumerate() if t.name == "ghostwriter-observe"]
+
+
+class Observing(unittest.TestCase):
+    def setUp(self):
+        self.jobs = Jobs()
+        self.addCleanup(self.jobs.close)
+
+    def game(self, reply):
+        from tools import observe
+
+        made = []
+        patch = mock.patch.object(observe, "Rcon", lambda h, p, pw: made.append(ClosableRcon(h, p, pw, reply)) or made[-1])
+        patch.start()
+        self.addCleanup(patch.stop)
+        return made
+
+    def test_an_observe_job_finds_the_groups(self):
+        self.game(test_tools.FakeRcon.game(test_tools.Observe.machines(1, "electronic-circuit", 4, 0.75, 1), lambda m, t: "item_ingredient_shortage"))
+        job = wait(self.jobs, self.jobs.observe("127.0.0.1", 27015, "pw", seconds=1, suggest=1))
+        self.assertEqual(job["state"], "done", job)
+        self.assertIn("build", job["result"]["groups"][0]["suggestion"])
+
+    def test_a_game_that_cannot_be_observed_fails_the_job_in_plain_words(self):
+        self.game(lambda t: "not json")
+        job = wait(self.jobs, self.jobs.observe("127.0.0.1", 27015, "pw", seconds=1))
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("doesn't expect", job["error"])
+
+    def test_bad_arguments_are_refused_before_a_job(self):
+        for kw in ({"seconds": 0}, {"seconds": "5"}, {"suggest": -1}, {"suggest": True}, {"target": 5}, {"area": [1, 2]}):
+            with self.subTest(kw), self.assertRaises(ValueError):
+                self.jobs.observe("127.0.0.1", 27015, "pw", **kw)
+
+    def test_cancel_stops_an_observe(self):
+        made = self.game(lambda t: "0" if t.endswith("rcon.print(game.tick)")  # never ticks
+                         else '{"tick": 0, "machines": [], "statuses": {}}')
+        job_id = self.jobs.observe("127.0.0.1", 27015, "pw", seconds=1)
+        deadline = time.monotonic() + 5
+        while not (made and made[0].sent):  # sent: past opened, so cancel has the connection to close
+            self.assertLess(time.monotonic(), deadline, "never observed")
+            time.sleep(0.01)
+        self.jobs.cancel(job_id)
+        self.assertEqual(wait(self.jobs, job_id, timeout=5)["state"], "cancelled")
+        self.assertTrue(made[0].closed)
+        deadline = time.monotonic() + 5
+        while observe_threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(observe_threads(), [])
+        self.assertEqual(self.jobs.get(job_id)["state"], "cancelled")
 
 
 class Builds(unittest.TestCase):

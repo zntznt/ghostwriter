@@ -80,8 +80,20 @@ async def _job_call(fn, *args):
         return JSONResponse({"error": str(e)}, 400)
 
 
+NO_PASSWORD = "no RCON password set: set GHOSTWRITER_RCON_PASSWORD or the service's password"
+OBSERVE_KEYS = {"seconds", "area", "suggest", "target", "belt", "research"}
+
+
 def make_app(service: Service, port: int):
     mcp = MCPServer("ghostwriter")
+
+    def observe_configured(kwargs: dict) -> dict:
+        """An observe job on the configured target: callers never name a host, port or password."""
+        cfg = service.config.load()
+        password = service.config.password(cfg)
+        if not password:
+            raise ValueError(NO_PASSWORD)
+        return {"job": service.jobs.observe(cfg["host"], cfg["port"], password, **kwargs)}
 
     @mcp.custom_route("/", methods=["GET"])
     async def page(request):
@@ -134,6 +146,15 @@ def make_app(service: Service, port: int):
         if not all(v is None or isinstance(v, str) for v in (job, entry)):
             return JSONResponse({"error": 'the body is {"job": str} or {"entry": str}'}, 400)
         return await _job_call(lambda: {"job": service.jobs.validate(job, entry)})
+
+    @mcp.custom_route("/api/observe", methods=["POST"])
+    async def observe(request):
+        require_token(request, service)
+        body = await _body(request)
+        if unknown := sorted(set(body) - OBSERVE_KEYS):
+            return JSONResponse({"error": f"observe takes none of {', '.join(unknown)}: it watches the configured target"
+                                          f" with {', '.join(sorted(OBSERVE_KEYS))}"}, 400)
+        return await _job_call(observe_configured, body)
 
     @mcp.custom_route("/api/target", methods=["GET"])
     async def target(request):
@@ -190,7 +211,7 @@ def make_app(service: Service, port: int):
 
     @mcp.tool()
     async def job(id: str) -> dict[str, Any]:
-        """The state of a build or validation job, with its result once done."""
+        """The state of a build, validation or observe job, with its result once done."""
         return await tool_call(service.jobs.get, id)
 
     @mcp.tool()
@@ -202,6 +223,15 @@ def make_app(service: Service, port: int):
     async def validate(job: str | None = None, entry: str | None = None) -> dict[str, Any]:
         """Validate a finished build job (job) or a library entry (entry) in a game server. Returns {"job": id}; poll it with `job`."""
         return await tool_call(lambda: {"job": service.jobs.validate(job, entry)})
+
+    @mcp.tool()
+    async def observe(seconds: float = 30, suggest: int = 10, target: str = "actual",
+                      belt: str = "turbo-transport-belt", research: str = "auto") -> dict[str, Any]:
+        """Watch the player's configured game for `seconds` of game time and report each group of machines,
+        with a build suggestion for the top `suggest` problems. Returns {"job": id}; poll it with `job`.
+        Observing sends Lua console commands, which turns this save's achievements off for good (a Factorio rule)."""
+        return await tool_call(observe_configured, dict(seconds=seconds, suggest=suggest, target=target,
+                                                        belt=belt, research=research))
 
     app = mcp.streamable_http_app(stateless_http=True, json_response=True)
     app.add_exception_handler(HTTPException, _http_error)
