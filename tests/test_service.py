@@ -18,7 +18,7 @@ from starlette.requests import Request
 
 from generators import assembly_row, factory, fluid_row, production, smelting_column
 from tools import bp, core, rates
-from tools.serve import estimates
+from tools.serve import config, estimates
 from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
 from tools.serve.jobs import Jobs
@@ -192,6 +192,21 @@ def mcp_call(port, method, params, id=1):
     return body
 
 
+def isolate_config():
+    """Point the config at a temp file and drop the password variable; returns the stop function.
+    Tests never touch the developer's real ~/.config."""
+    tmp = tempfile.TemporaryDirectory()
+    patch = mock.patch.dict(os.environ, {"GHOSTWRITER_CONFIG": str(Path(tmp.name) / "service.json")})
+    patch.start()
+    os.environ.pop("GHOSTWRITER_RCON_PASSWORD", None)
+
+    def stop():
+        patch.stop()
+        tmp.cleanup()
+
+    return stop
+
+
 class Recorder:
     """An estimate function that records what ran and holds each call until the gate opens."""
 
@@ -257,6 +272,7 @@ class Estimator(unittest.TestCase):
 class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.restore_config = isolate_config()
         cls.service = Service()
         cls.port, cls.stop = serve(cls.service)
 
@@ -264,6 +280,7 @@ class Http(unittest.TestCase):
     def tearDownClass(cls):
         cls.stop()
         cls.service.close()
+        cls.restore_config()
 
     def test_an_estimate_over_http_is_the_cores(self):
         status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 5}})
@@ -335,10 +352,42 @@ class Http(unittest.TestCase):
         self.assertEqual(request(self.port, "POST", "/api/validate", {"job": "nope"}, headers=token)[0], 404)
         self.assertEqual(request(self.port, "POST", "/api/validate", {"entry": "x"})[0], 403)
 
+    def test_the_password_goes_in_with_the_token_and_never_comes_out(self):
+        self.assertEqual(request(self.port, "PUT", "/api/target/password", {"password": "s3cret"})[0], 403)
+        status, body = request(self.port, "PUT", "/api/target/password", {"password": "s3cret"},
+                               headers={"X-Ghostwriter-Token": self.service.token})
+        self.assertEqual((status, body["password_set"]), (200, True))
+        self.assertNotIn("s3cret", json.dumps(request(self.port, "GET", "/api/target")[1]))
+
+    def test_the_target_changes_with_the_token(self):
+        token = {"X-Ghostwriter-Token": self.service.token}
+        self.assertEqual(request(self.port, "PUT", "/api/target", {"host": "h", "port": 1})[0], 403)
+        status, body = request(self.port, "PUT", "/api/target", {"host": "10.0.0.2", "port": 27016}, headers=token)
+        self.assertEqual((status, body["host"], body["port"], body["password_set"]), (200, "10.0.0.2", 27016, False))
+        self.assertEqual(request(self.port, "GET", "/api/target")[1], body)
+
+    def test_a_bad_target_or_password_is_a_400_that_does_not_echo_it(self):
+        token = {"X-Ghostwriter-Token": self.service.token}
+        for path, body in (("/api/target", {"host": "h", "port": "hunter2-port"}),
+                           ("/api/target", {"host": "h", "port": 70000}),
+                           ("/api/target", {"host": "h", "port": 0}),
+                           ("/api/target", {"host": "h", "port": True}),
+                           ("/api/target", {"host": "", "port": 1}),
+                           ("/api/target", {"host": ["hunter2-host"], "port": 1}),
+                           ("/api/target/password", {"password": 12345678}),
+                           ("/api/target/password", {})):
+            with self.subTest(body=body):
+                status, answer = request(self.port, "PUT", path, body, headers=token)
+                self.assertEqual(status, 400)
+                self.assertNotIn("hunter2", json.dumps(answer))
+                self.assertNotIn("70000", json.dumps(answer))
+                self.assertNotIn("12345678", json.dumps(answer))
+
 
 class Mcp(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.restore_config = isolate_config()
         cls.service = Service()
         cls.port, cls.stop = serve(cls.service)
 
@@ -346,6 +395,7 @@ class Mcp(unittest.TestCase):
     def tearDownClass(cls):
         cls.stop()
         cls.service.close()
+        cls.restore_config()
 
     def call(self, name, **arguments):
         return mcp_call(self.port, "tools/call", {"name": name, "arguments": arguments})["result"]
@@ -404,6 +454,40 @@ class Mcp(unittest.TestCase):
         self.assertIn("factory", tools["estimate"])
         self.assertIn("job", tools["build"])
 
+
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(isolate_config())
+
+    def test_the_file_is_the_players_only(self):
+        config.set_password("s3cret")
+        if os.name != "nt":
+            self.assertEqual(config.config_path().stat().st_mode & 0o777, 0o600)
+
+    def test_changing_the_target_forgets_the_password(self):
+        config.set_password("s3cret")
+        config.set_target("127.0.0.1", 27016)
+        self.assertIsNone(config.password(config.load()))
+
+    def test_the_same_target_keeps_the_password(self):
+        config.set_password("s3cret")
+        config.set_target("127.0.0.1", 27015)
+        self.assertEqual(config.password(config.load()), "s3cret")
+
+    def test_the_environment_wins(self):
+        config.set_password("stored")
+        with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "env"}):
+            self.assertEqual(config.password(config.load()), "env")
+
+    def test_public_never_holds_the_password(self):
+        config.set_password("s3cret")
+        self.assertNotIn("s3cret", json.dumps(config.public(config.load())))
+
+    def test_the_default_target_and_the_launch_words(self):
+        self.assertEqual(config.public(config.load()), {
+            "host": "127.0.0.1", "port": 27015, "password_set": False,
+            "launch": "--rcon-port 27015 --rcon-password <your password>"})
 
 
 class Memo(unittest.TestCase):

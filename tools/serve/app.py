@@ -13,6 +13,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
 from tools import core
+from tools.serve import config
 from tools.serve.estimates import Estimator, Superseded
 from tools.serve.jobs import Jobs
 
@@ -22,6 +23,7 @@ class Service:
         self.token = secrets.token_urlsafe(32)
         self.estimator = Estimator()
         self.jobs = Jobs()
+        self.config = config  # the module: it keeps no state, so routes load() per request
 
     def close(self) -> None:
         self.estimator.close()
@@ -132,6 +134,30 @@ def make_app(service: Service, port: int):
         if not all(v is None or isinstance(v, str) for v in (job, entry)):
             return JSONResponse({"error": 'the body is {"job": str} or {"entry": str}'}, 400)
         return await _job_call(lambda: {"job": service.jobs.validate(job, entry)})
+
+    @mcp.custom_route("/api/target", methods=["GET"])
+    async def target(request):
+        return JSONResponse(service.config.public(service.config.load()))
+
+    @mcp.custom_route("/api/target", methods=["PUT"])
+    async def set_target(request):
+        require_token(request, service)
+        body = await _body(request)
+        try:
+            cfg = await anyio.to_thread.run_sync(service.config.set_target, body.get("host"), body.get("port"))
+        except ValueError as e:  # the message is fixed text, never the body
+            return JSONResponse({"error": str(e)}, 400)
+        return JSONResponse(service.config.public(cfg))
+
+    @mcp.custom_route("/api/target/password", methods=["PUT"])
+    async def set_password(request):
+        require_token(request, service)
+        body = await _body(request)
+        try:
+            cfg = await anyio.to_thread.run_sync(service.config.set_password, body.get("password"))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        return JSONResponse(service.config.public(cfg))
 
     async def tool_call(fn, *args):
         """fn's answer off the event loop; a core ValueError or a missing job becomes a tool error with its text."""
