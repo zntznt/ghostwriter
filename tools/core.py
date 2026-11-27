@@ -3,6 +3,7 @@ shared by tools.bp and the service."""
 
 import functools
 import importlib
+import math
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,8 +177,20 @@ def estimate(params: dict) -> dict:
         if k not in SETTINGS:
             raise ValueError(f"unknown setting {k}")
     params = {k: cast(v) for k, v in params.items()}
+    # JSON from the service: anything solve can't take is a ValueError here.
+    if not isinstance(params.get("item"), str):
+        raise ValueError(f"item is an item's name, not {params.get('item')!r}")
+    rate = params.get("rate")
+    try:
+        if isinstance(rate, bool):
+            raise TypeError
+        params["rate"] = float(rate)
+    except (TypeError, ValueError):
+        raise ValueError(f"rate is a number, not {rate!r}") from None
+    if not math.isfinite(params["rate"]):
+        raise ValueError(f"rate is a finite number, not {rate!r}")
     steps, inputs = production.solve(**params)
-    marks = production.breakpoints(steps, float(params["rate"]))
+    marks = production.breakpoints(steps, params["rate"])
     nearest = min((b for b in marks if b["machines_at"] is not None), key=lambda b: b["machines_at"], default=None)
     return {"steps": [step_json(s) for s in steps], "inputs": inputs, "power": production.power_lines(steps),
             "watts": sum(map(production.watts, steps)), "range": {"min": production.MIN_RATE, "max": None},
@@ -185,7 +198,7 @@ def estimate(params: dict) -> dict:
 
 
 @functools.cache
-def items() -> list[str]:
+def items() -> tuple[str, ...]:
     """Every item and fluid production.solve can plan, sorted."""
     def plannable(name):
         try:
@@ -193,4 +206,4 @@ def items() -> list[str]:
         except ValueError:
             return False
 
-    return sorted(n for n in {*item_data.raw, *fluids.raw} if plannable(n))
+    return tuple(sorted(n for n in {*item_data.raw, *fluids.raw} if plannable(n)))

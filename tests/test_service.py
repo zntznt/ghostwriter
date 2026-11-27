@@ -85,15 +85,34 @@ class Estimate(unittest.TestCase):
 
     def test_a_step_changes_just_past_its_breakpoint_and_not_before(self):
         rate = 5
-        e = core.estimate({"item": "electronic-circuit", "rate": rate})
-        for b, s in zip(e["breakpoints"], e["steps"]):
-            with self.subTest(b["item"]):
-                self.assertGreater(b["machines_at"], rate)
-                before = {x.item: x for x in production.solve("electronic-circuit", b["machines_at"] * 0.999)[0]}
-                after = {x.item: x for x in production.solve("electronic-circuit", b["machines_at"] * 1.001)[0]}
-                self.assertEqual((before[s["item"]].rows, before[s["item"]].params), (s["rows"], s["params"]))
-                self.assertNotEqual((after[s["item"]].rows, after[s["item"]].params), (s["rows"], s["params"]))
-        self.assertEqual(e["next"]["rate"], min(b["machines_at"] for b in e["breakpoints"]))
+        for settings in ({"item": "electronic-circuit"}, {"item": "plastic-bar", "oil": 1}):
+            e = core.estimate({**settings, "rate": rate})
+            kw = {k: v for k, v in settings.items() if k != "item"}
+            marks = [(b, s) for b, s in zip(e["breakpoints"], e["steps"]) if b["machines_at"] is not None]
+            for b, s in marks:
+                with self.subTest(settings=settings, item=b["item"]):
+                    self.assertGreater(b["machines_at"], rate)
+                    if b["rows_at"] is not None:
+                        self.assertGreaterEqual(b["rows_at"], b["machines_at"])
+                    before = {x.item: x for x in production.solve(settings["item"], b["machines_at"] * 0.999, **kw)[0]}
+                    after = {x.item: x for x in production.solve(settings["item"], b["machines_at"] * 1.001, **kw)[0]}
+                    self.assertEqual((before[s["item"]].rows, before[s["item"]].params), (s["rows"], s["params"]))
+                    self.assertNotEqual((after[s["item"]].rows, after[s["item"]].params), (s["rows"], s["params"]))
+            self.assertEqual(e["next"]["rate"], min(b["machines_at"] for b, _ in marks))
+        self.assertIn(None, [b["rows_at"] for b in core.estimate({"item": "plastic-bar", "rate": rate, "oil": 1})["breakpoints"]])
+
+    def test_bad_inputs_are_value_errors(self):
+        for params in ({"rate": 1}, {"item": "electronic-circuit"}, {"item": ["electronic-circuit"], "rate": 1},
+                       {"item": "electronic-circuit", "rate": None}, {"item": "electronic-circuit", "rate": True},
+                       {"item": "electronic-circuit", "rate": "fast"}, {"item": "electronic-circuit", "rate": [5]},
+                       {"item": "electronic-circuit", "rate": float("inf")},
+                       {"item": "electronic-circuit", "rate": float("nan")},
+                       {"item": "electronic-circuit", "rate": "nan"}):
+            with self.subTest(params), self.assertRaises(ValueError):
+                core.estimate(params)
+        with self.assertRaisesRegex(ValueError, "rate is at least"):
+            production.solve("electronic-circuit", float("nan"))
+        core.estimate({"item": "iron-gear-wheel", "rate": 1e300})  # no maximum
 
     def test_full_rows_rate_at_least_the_built_ones(self):
         steps, _ = production.solve("plastic-bar", 5, oil=1)
@@ -102,6 +121,7 @@ class Estimate(unittest.TestCase):
 
     def test_items_lists_what_can_be_planned(self):
         names = core.items()
+        self.assertIsInstance(names, tuple)  # cached: not a list a caller could change
         for name in ("electronic-circuit", "iron-plate", "petroleum-gas", "utility-science-pack"):
             self.assertIn(name, names)
         for name in ("iron-ore", "wood", "crude-oil"):

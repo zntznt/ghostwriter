@@ -95,7 +95,7 @@ def solve(item: str, rate: float, machine="assembling-machine-2", belt="transpor
     for what foundries cast (CASTING); a by-product (lava's stone) is a negative input."""
     if machine not in MACHINES:
         raise ValueError(f"machine is one of {MACHINES}")
-    if float(rate) < MIN_RATE:
+    if not float(rate) >= MIN_RATE:  # NaN too
         raise ValueError(f"rate is at least {MIN_RATE:g}/s, not {rate!r}")
     rates.check_modules(modules)
     rates.check_beacon_modules(beacons)
