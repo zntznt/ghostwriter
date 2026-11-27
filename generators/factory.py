@@ -516,6 +516,12 @@ def build(item="electronic-circuit", rate=5, machine="assembling-machine-2", bel
     return compact[1].bp if compact else _build(p)[0]
 
 
+def kept_steps(layout="compact", budget=None, cells=1, effort=1, **params) -> list[production.Step]:
+    """The steps of the layout build keeps (from _COMPACT after a build in this process)."""
+    compact = _compact(layout, params, budget, cells=cells, effort=effort)
+    return compact[0]["steps"] if compact else plan(**params)["steps"]
+
+
 _COMPACT = {}  # params -> (parts, compact.Result) or the reason it isn't compact: build and flow_tests share one search
 
 

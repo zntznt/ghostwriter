@@ -1,19 +1,23 @@
 """The CLI's build, check and validate sequences, without printing or exiting:
 shared by tools.bp and the service."""
 
+import contextlib
 import functools
 import importlib
+import inspect
+import io
 import math
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from draftsman.data import fluids, items as item_data
 
 from generators import production
 from tools.check import check
-from tools.codec import decode, read_input
+from tools.codec import decode, encode, read_input
+from tools.factorio import locate
 from tools.library import load_book
 from validator.circuit import run_circuit_tests
 from validator.flow import run_flow_tests
@@ -23,6 +27,8 @@ from validator.validate import validate as validate_blueprint
 
 ROOT = Path(__file__).resolve().parent.parent
 LIBRARY = ROOT / "library"
+# The generators the service builds.
+BUILDABLE = ("production", "factory")
 # production.solve's settings an estimate takes.
 SETTINGS = ("item", "rate", "machine", "belt", "smelt", "furnace", "raw", "oil", "research", "modules", "beacons",
             "casting")
@@ -67,9 +73,9 @@ def generator_tests(module, params, blueprint, data) -> tuple:
     return circuit, flow
 
 
-def gen(name: str, params: dict, chain: bool = False) -> Generated:
+def gen(name: str, params: dict, chain: bool = False, phase: Callable[[str], None] = lambda _: None) -> Generated:
     """Build generators.NAME, check it and collect its tests (and, with chain, the
-    book's chain test). A ValueError from the generator propagates."""
+    book's chain test), calling phase("tests") between. A ValueError from the generator propagates."""
     module = importlib.import_module(f"generators.{name}")
     params = {k: cast(v) for k, v in params.items()}
     with warnings.catch_warnings():
@@ -80,6 +86,7 @@ def gen(name: str, params: dict, chain: bool = False) -> Generated:
     problems = check(data)
     if has_errors(problems):
         return Generated(data, problems, [], {})
+    phase("tests")
     items = [("", data, *generator_tests(module, params, blueprint, data))]
     tested = {None: items[0][2:]}
     if hasattr(module, "parts"):
@@ -162,6 +169,89 @@ def library_items(srcs: list[str]) -> list[tuple]:
                 tests = load_tests(tests_path(path), data)
             items.append((label if len(srcs) > 1 else "", data, *_split(tests)))
     return items
+
+
+def entry_path(entry: str) -> Path:
+    """LIBRARY / entry, refused (ValueError) unless it is an existing entry inside LIBRARY."""
+    library = LIBRARY.resolve()
+    path = (library / entry).resolve()
+    if path == library or not path.is_relative_to(library) or not path.exists():
+        raise ValueError(f"{entry!r} is not an entry in library/")
+    return path
+
+
+def build_key(name: str, params: dict) -> tuple:
+    """What a remembered build is found by: the generator and its params cast as the CLI
+    casts them, with its signature's defaults filled in ("" for a non-"" default is the default)."""
+    if name not in BUILDABLE:
+        raise ValueError(f"build takes one of {BUILDABLE}")
+    # Built as generators/factory.py _compact builds its key.
+    defaults = {k: v.default for k, v in inspect.signature(importlib.import_module(f"generators.{name}").build)
+                .parameters.items()}
+    cast_params = {}
+    for k, v in params.items():
+        if k not in defaults:
+            raise ValueError(f"unknown setting {k}")
+        v = cast(v)
+        cast_params[k] = defaults[k] if v == "" and defaults[k] != "" else v
+    key = (name, *sorted({**defaults, **cast_params}.items()))
+    try:
+        hash(key)
+    except TypeError:
+        raise ValueError("settings are strings or numbers") from None
+    return key
+
+
+def built_steps(name: str, params: dict) -> list | None:
+    """The planner's steps of what generators.NAME built with params, None for one without steps."""
+    if name == "factory":
+        from generators import factory
+
+        return factory.kept_steps(**params)
+    if name == "production":
+        return production.solve(**params)[0]
+    return None
+
+
+def _check(reports: list[dict]) -> dict:
+    return {"version": reports[0]["version"], "ok": all(r["ok"] for r in reports[1:]), "items": reports[1:]}
+
+
+def _game() -> Path | None:
+    exe = locate()
+    return exe if exe and exe.is_file() else None
+
+
+def run_build(name: str, params: dict, validate: bool, phase: Callable[[str], None]) -> dict:
+    """Build (and with validate and a game, validate) as the service's worker does: the
+    generator's stderr becomes summary. Keys starting with _ stay in the service."""
+    build_key(name, params)  # refuses what isn't buildable
+    params = {k: cast(v) for k, v in params.items()}
+    phase("building")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        g = gen(name, params, chain=validate, phase=phase)
+    if has_errors(g.problems):
+        raise ValueError("; ".join(g.problems))
+    steps = built_steps(name, params)
+    check = None
+    if validate and _game():
+        phase("validating")
+        check = run_validate(g.items)["check"]
+    return {"generator": name, "params": params, "blueprint": encode(g.data), "problems": g.problems,
+            "summary": err.getvalue().splitlines(), "steps": None if steps is None else [step_json(s) for s in steps],
+            "power": None if steps is None else production.power_lines(steps), "check": check,
+            "_items": g.items, "_tested": g.tested}
+
+
+def run_validate(items: list | None = None, entry: str | None = None) -> dict:
+    """Validate items (as validate takes them) or a library entry in the game."""
+    exe = _game()
+    if exe is None:
+        raise ValueError("no Factorio executable: run python -m validator.fetch or set $FACTORIO")
+    if entry is not None:
+        items = library_items([str(entry_path(entry))])
+    return {"check": _check(list(validate(items, str(exe))))}
 
 
 def step_json(s: production.Step) -> dict:

@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -13,10 +14,12 @@ from unittest import mock
 import uvicorn
 from starlette.requests import Request
 
-from generators import assembly_row, fluid_row, production, smelting_column
+from generators import assembly_row, factory, fluid_row, production, smelting_column
 from tools import bp, core, rates
 from tools.serve import estimates
+from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
+from tools.serve.jobs import Jobs
 from validator.server import _free_port
 from tools.codec import encode
 from validator.validate import Report
@@ -246,7 +249,7 @@ class Http(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.stop()
-        cls.service.estimator.close()
+        cls.service.close()
 
     def test_an_estimate_over_http_is_the_cores(self):
         status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 5}})
@@ -298,6 +301,26 @@ class Http(unittest.TestCase):
                 require_token(req(headers), self.service)
             self.assertEqual(caught.exception.status_code, 403)
 
+    def test_starting_and_cancelling_need_the_token(self):
+        body = {"generator": "production", "params": {"item": "iron-gear-wheel", "rate": 1}}
+        self.assertEqual(request(self.port, "POST", "/api/build", body)[0], 403)
+        status, started = request(self.port, "POST", "/api/build", body, headers={"X-Ghostwriter-Token": self.service.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(request(self.port, "POST", f"/api/jobs/{started['job']}/cancel")[0], 403)
+        self.assertEqual(request(self.port, "GET", f"/api/jobs/{started['job']}")[0], 200)
+        self.assertEqual(request(self.port, "GET", "/api/jobs/nope")[0], 404)
+
+    def test_bad_builds_and_entries_are_400s(self):
+        token = {"X-Ghostwriter-Token": self.service.token}
+        for path, body in (("/api/build", {"generator": "platform", "params": {}}),
+                           ("/api/build", {"generator": "production", "params": []}),
+                           ("/api/validate", {"entry": "../README.md"}),
+                           ("/api/validate", {})):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(request(self.port, "POST", path, body, headers=token)[0], 400)
+        self.assertEqual(request(self.port, "POST", "/api/validate", {"job": "nope"}, headers=token)[0], 404)
+        self.assertEqual(request(self.port, "POST", "/api/validate", {"entry": "x"})[0], 403)
+
 
 class Memo(unittest.TestCase):
     def setUp(self):
@@ -340,3 +363,95 @@ class Memo(unittest.TestCase):
         with mock.patch.object(assembly_row, "build", wraps=assembly_row.build) as build:
             self.assertEqual(production.row_area("assembly_row", params), production.row_area("assembly_row", params))
         self.assertEqual(build.call_count, 1)
+
+
+def wait(jobs, job_id, until=("done", "failed", "cancelled"), timeout=180) -> dict:
+    deadline = time.monotonic() + timeout
+    while (job := jobs.get(job_id))["state"] not in until:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"job still {job['state']} after {timeout} s: {job}")
+        time.sleep(0.05)
+    return job
+
+
+class Builds(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = Jobs()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.jobs.close()
+
+    def test_build_key_fills_defaults_and_casts(self):
+        a = core.build_key("factory", {"item": "electronic-circuit", "rate": "5", "oil": ""})
+        self.assertEqual(a, core.build_key("factory", {"item": "electronic-circuit", "rate": 5, "oil": 0}))
+        self.assertTrue({("effort", 1), ("cells", 1), ("layout", "compact"), ("budget", None)} <= set(a[1:]))
+
+    def test_a_build_key_refuses_what_build_cannot_take(self):
+        for params in ({"item": "iron-gear-wheel", "speed": 2}, {"item": ["iron-gear-wheel"]}):
+            with self.subTest(params), self.assertRaises(ValueError):
+                core.build_key("production", params)
+
+    def test_kept_steps_are_the_built_layouts(self):
+        params = {"item": "iron-gear-wheel", "rate": 1, "layout": "bus"}
+        self.assertEqual([(s.item, s.rows) for s in factory.kept_steps(**params)],
+                         [(s.item, s.rows) for s in factory.plan(item="iron-gear-wheel", rate=1)["steps"]])
+
+    def test_a_build_job_gives_the_blueprint_its_summary_and_steps(self):
+        job = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
+        self.assertEqual(job["state"], "done", job)
+        r = job["result"]
+        self.assertEqual(r["blueprint"], encode(core.gen("production", {"item": "iron-gear-wheel", "rate": 1}).data))
+        self.assertTrue(any(l.startswith("production power:") for l in r["summary"]))
+        self.assertEqual(r["power"], production.power_lines(production.solve("iron-gear-wheel", 1)[0]))
+        self.assertNotIn("_items", r)
+
+    def test_asking_again_returns_the_remembered_build(self):
+        first = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
+        again = self.jobs.get(self.jobs.build("production", {"item": "iron-gear-wheel", "rate": "1", "oil": ""}))
+        self.assertEqual((again["state"], again["result"]["remembered"]), ("done", True))
+        self.assertEqual(again["result"]["blueprint"], first["result"]["blueprint"])
+
+    def test_a_generators_reason_fails_the_job(self):
+        job = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 0}))
+        self.assertEqual(job["state"], "failed", job)
+        self.assertIn("rate is at least", job["error"])
+
+    def test_cancel_stops_a_running_build(self):
+        job_id = self.jobs.build("factory", {"item": "logistic-science-pack", "rate": 1})  # about 69 s
+        wait(self.jobs, job_id, until=("running",))
+        self.jobs.cancel(job_id)
+        self.assertEqual(wait(self.jobs, job_id, timeout=10)["state"], "cancelled")
+        # the next build starts a fresh worker and finishes
+        self.assertEqual(wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 2}))["state"], "done")
+
+    def test_only_service_generators_build(self):
+        for name in ("platform", "gated_requester", "../tools/bp"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "build takes one of"):
+                self.jobs.build(name, {})
+
+    def test_an_entry_outside_the_library_is_refused(self):
+        for entry in ("../README.md", "/etc/passwd", "science/../../tools/bp.py", "nope.json", "", "."):
+            with self.subTest(entry), self.assertRaises(ValueError):
+                core.entry_path(entry)
+
+    def test_unknown_jobs_are_key_errors(self):
+        for call in (self.jobs.get, self.jobs.cancel, lambda j: self.jobs.validate(job=j)):
+            with self.assertRaises(KeyError):
+                call("nope")
+
+    def test_a_build_without_a_game_has_no_check(self):
+        with mock.patch.dict(os.environ, {"FACTORIO": "/nonexistent/factorio"}):
+            jobs = Jobs()  # a fresh worker spawned with that environment
+            self.addCleanup(jobs.close)
+            job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}, validate=True))
+        self.assertEqual(job["state"], "done", job)
+        self.assertIsNone(job["result"]["check"])
+
+    @unittest.skipUnless(locate() or os.environ.get("GHOSTWRITER_REQUIRE_FACTORIO"), "needs a Factorio executable")
+    def test_a_build_asked_to_validate_passes_in_game(self):
+        job = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}, validate=True), timeout=600)
+        self.assertTrue(job["result"]["check"]["ok"], job)
+        again = wait(self.jobs, self.jobs.validate(job=job["id"]), timeout=600)
+        self.assertTrue(again["result"]["check"]["ok"], again)
