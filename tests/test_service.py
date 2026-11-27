@@ -495,6 +495,11 @@ class Config(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600) if os.name != "nt" else None
                 self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
+    def test_a_failed_save_leaves_no_temp_file(self):
+        with mock.patch.object(os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            config.set_password("s3cret")
+        self.assertEqual(list(config.config_path().parent.glob("*.tmp")), [])
+
     def test_the_default_target_and_the_launch_words(self):
         self.assertEqual(config.public(config.load()), {
             "host": "127.0.0.1", "port": 27015, "password_set": False,

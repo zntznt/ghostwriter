@@ -1,7 +1,9 @@
 """The one RCON target the service observes, and its password, kept on the player's machine.
 Module functions only: nothing is cached, so every call reads the file as it is."""
+import contextlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 DEFAULT = {"host": "127.0.0.1", "port": 27015}
@@ -26,13 +28,19 @@ def save(cfg: dict) -> None:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # shortcut: on Windows the file relies on the user profile's default ACL; set one explicitly if the service runs on shared Windows machines.
-    # Write beside it and replace, so a crash mid-write never leaves a half file.
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(cfg))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    # Write beside it and replace, so a crash mid-write never leaves a half file; mkstemp is 0600 and exclusive.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="service.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(cfg))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 def password(cfg: dict) -> str | None:
