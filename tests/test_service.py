@@ -365,6 +365,39 @@ class Mcp(unittest.TestCase):
         self.assertTrue(got["isError"])
         self.assertIn("no such job", got["content"][0]["text"])
 
+    def test_an_older_client_initializes_first(self):
+        old = {"Accept": "application/json, text/event-stream"}
+        status, body = request(self.port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "old", "version": "0"}}}, headers=old)
+        self.assertEqual((status, body["result"]["protocolVersion"]), (200, "2025-06-18"))
+        status, body = request(self.port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                               headers={**old, "MCP-Protocol-Version": "2025-06-18"})
+        self.assertEqual(status, 200)
+        self.assertEqual({t["name"] for t in body["result"]["tools"]}, {"items", "estimate", "build", "job", "cancel", "validate"})
+
+    def test_a_build_runs_as_a_job_without_a_token(self):
+        started = self.call("build", generator="production", params={"item": "iron-gear-wheel", "rate": 1})
+        self.assertFalse(started["isError"])
+        id = started["structuredContent"]["job"]
+        job = wait(self.service.jobs, id)
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(self.call("job", id=id)["structuredContent"]["state"], "done")
+        self.assertEqual(self.call("cancel", id=id)["structuredContent"]["state"], "done")
+
+    def test_a_queued_job_is_cancelled_through_mcp(self):
+        id = self.call("build", generator="production", params={"item": "iron-gear-wheel", "rate": 3})["structuredContent"]["job"]
+        got = self.call("cancel", id=id)["structuredContent"]
+        self.assertIn(got["state"], ("cancelled", "done"))
+
+    def test_validate_wants_a_job_or_an_entry(self):
+        got = self.call("validate")
+        self.assertTrue(got["isError"])
+        self.assertIn("validate takes a job or a library entry", got["content"][0]["text"])
+        done = wait(self.service.jobs, self.call("build", generator="production", params={"item": "iron-gear-wheel", "rate": 1})["structuredContent"]["job"])
+        got = self.call("validate", job=done["id"])
+        self.assertIn("job", got["structuredContent"])
+        self.call("cancel", id=got["structuredContent"]["job"])
+
     def test_the_descriptions_say_what_an_estimate_is(self):
         tools = {t["name"]: t["description"] for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
         self.assertIn("before layout", tools["estimate"])
