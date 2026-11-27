@@ -3,9 +3,11 @@ import asyncio
 import hmac
 import json
 import secrets
+from typing import Any
 
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -130,6 +132,50 @@ def make_app(service: Service, port: int):
         if not all(v is None or isinstance(v, str) for v in (job, entry)):
             return JSONResponse({"error": 'the body is {"job": str} or {"entry": str}'}, 400)
         return await _job_call(lambda: {"job": service.jobs.validate(job, entry)})
+
+    async def tool_call(fn, *args):
+        """fn's answer off the event loop; a core ValueError or a missing job becomes a tool error with its text."""
+        try:
+            return await anyio.to_thread.run_sync(fn, *args)
+        except KeyError:
+            raise ToolError("no such job") from None
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+
+    @mcp.tool()
+    async def items() -> list[str]:
+        """The item names a plan can be made for."""
+        return list(await anyio.to_thread.run_sync(core.items))
+
+    @mcp.tool()
+    async def estimate(params: dict) -> dict[str, Any]:
+        """Size a plan for params, e.g. {"item": "electronic-circuit", "rate": 5}. An estimate is "before layout":
+        a `factory` build can differ in machines, power and footprint. Never superseded by another call."""
+        try:
+            return await asyncio.wrap_future(service.estimator.submit(params, None))
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+
+    @mcp.tool()
+    async def build(generator: str, params: dict, validate: bool = False) -> dict[str, Any]:
+        """Start a build of a generator with params. Builds are jobs: returns {"job": id}; poll it with `job`.
+        With validate=True the result is also run in a game server."""
+        return await tool_call(lambda: {"job": service.jobs.build(generator, params, validate)})
+
+    @mcp.tool()
+    async def job(id: str) -> dict[str, Any]:
+        """The state of a build or validation job, with its result once done."""
+        return await tool_call(service.jobs.get, id)
+
+    @mcp.tool()
+    async def cancel(id: str) -> dict[str, Any]:
+        """Cancel a running job."""
+        return await tool_call(service.jobs.cancel, id)
+
+    @mcp.tool()
+    async def validate(job: str | None = None, entry: str | None = None) -> dict[str, Any]:
+        """Validate a finished build job (job) or a library entry (entry) in a game server. Returns {"job": id}; poll it with `job`."""
+        return await tool_call(lambda: {"job": service.jobs.validate(job, entry)})
 
     app = mcp.streamable_http_app(stateless_http=True, json_response=True)
     app.add_exception_handler(HTTPException, _http_error)

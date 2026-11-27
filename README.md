@@ -39,6 +39,7 @@ layout can fix, the exact command that builds a better one. See
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m validator.fetch 2.1.23      # headless server for validation (Linux; elsewhere the installed game is found)
 .venv/bin/python -m tools.serve   # the local service for the UI and AI clients: http://127.0.0.1:8765/
+claude mcp add --transport http ghostwriter http://127.0.0.1:8765/mcp   # AI clients use the running service
 .venv/bin/python -m tools.bp gen gated_requester item=iron-plate count=100 --validate
 .venv/bin/python -m tools.bp gen factory item=electronic-circuit rate=5 --validate      # rows on shelves, all connected, products handed straight over (the same layout on any machine; effort=N spends N times the search's steps for a smaller big factory, effort=5 for one you'll build once; budget=SECONDS only as a safety, default 300 times effort; stderr says how close it is to a proven lower bound, and "optimal on shelves" where an exact pass tried every layout on shelves under it)
 .venv/bin/python -m tools.bp gen factory item=electronic-circuit rate=5 layout=bus --validate   # the same rows on a main bus

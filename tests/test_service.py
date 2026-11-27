@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import uvicorn
+from mcp_types import LATEST_PROTOCOL_VERSION
 from starlette.requests import Request
 
 from generators import assembly_row, factory, fluid_row, production, smelting_column
@@ -179,6 +180,18 @@ def request(port, method, path, body=None, headers=None):
         conn.close()
 
 
+def mcp_call(port, method, params, id=1):
+    """One JSON-RPC call to /mcp. The latest protocol has no initialize: each request carries its version and capabilities."""
+    meta = {"io.modelcontextprotocol/protocolVersion": LATEST_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    status, body = request(port, "POST", "/mcp", {
+        "jsonrpc": "2.0", "id": id, "method": method, "params": {**params, "_meta": meta}},
+        headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": LATEST_PROTOCOL_VERSION,
+                 "Mcp-Method": method, **({"Mcp-Name": params["name"]} if method == "tools/call" else {})})
+    assert status == 200, (status, body)
+    return body
+
+
 class Recorder:
     """An estimate function that records what ran and holds each call until the gate opens."""
 
@@ -321,6 +334,43 @@ class Http(unittest.TestCase):
                 self.assertEqual(request(self.port, "POST", path, body, headers=token)[0], 400)
         self.assertEqual(request(self.port, "POST", "/api/validate", {"job": "nope"}, headers=token)[0], 404)
         self.assertEqual(request(self.port, "POST", "/api/validate", {"entry": "x"})[0], 403)
+
+
+class Mcp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.service = Service()
+        cls.port, cls.stop = serve(cls.service)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop()
+        cls.service.close()
+
+    def call(self, name, **arguments):
+        return mcp_call(self.port, "tools/call", {"name": name, "arguments": arguments})["result"]
+
+    def test_the_tools_answer_like_the_http_routes(self):
+        tools = {t["name"] for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
+        self.assertEqual(tools, {"items", "estimate", "build", "job", "cancel", "validate"})
+        got = self.call("estimate", params={"item": "electronic-circuit", "rate": 5})
+        self.assertEqual(got["structuredContent"]["power"], core.estimate({"item": "electronic-circuit", "rate": 5})["power"])
+        self.assertEqual(self.call("items")["structuredContent"]["result"], list(core.items()))
+
+    def test_a_core_error_is_a_tool_error_with_its_text(self):
+        got = self.call("estimate", params={"item": "electronic-circuit", "rate": 0})
+        self.assertTrue(got["isError"])
+        self.assertIn("rate is at least", got["content"][0]["text"])
+        got = self.call("job", id="nope")
+        self.assertTrue(got["isError"])
+        self.assertIn("no such job", got["content"][0]["text"])
+
+    def test_the_descriptions_say_what_an_estimate_is(self):
+        tools = {t["name"]: t["description"] for t in mcp_call(self.port, "tools/list", {})["result"]["tools"]}
+        self.assertIn("before layout", tools["estimate"])
+        self.assertIn("factory", tools["estimate"])
+        self.assertIn("job", tools["build"])
+
 
 
 class Memo(unittest.TestCase):
