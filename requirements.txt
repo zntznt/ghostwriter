@@ -3,3 +3,5 @@
 factorio-draftsman==4.0.1
 # The oil planner's mixed-integer program (generators/production.py); brings numpy.
 scipy==1.18.1
+# The local service (tools/serve): MCP over streamable HTTP; brings starlette, uvicorn, anyio.
+mcp==2.3.0

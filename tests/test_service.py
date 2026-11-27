@@ -1,10 +1,21 @@
 import contextlib
+import http.client
 import io
+import json
+import socket
+import threading
+import time
 import unittest
 from unittest import mock
 
+import uvicorn
+from starlette.requests import Request
+
 from generators import production, smelting_column
 from tools import bp, core
+from tools.serve import estimates
+from tools.serve.app import Service, make_app, require_token
+from validator.server import _free_port
 from tools.codec import encode
 from validator.validate import Report
 
@@ -128,3 +139,159 @@ class Estimate(unittest.TestCase):
             self.assertIn(name, names)
         for name in ("iron-ore", "wood", "crude-oil"):
             self.assertNotIn(name, names)
+
+
+def serve(service):
+    port = _free_port(socket.SOCK_STREAM)
+    server = uvicorn.Server(uvicorn.Config(make_app(service, port), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("the test service did not start")
+        time.sleep(0.01)
+
+    def stop():
+        server.should_exit = True
+        thread.join(10)
+
+    return port, stop
+
+
+def request(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request(method, path, body=None if body is None else json.dumps(body),
+                     headers={"Content-Type": "application/json", **(headers or {})})
+        response = conn.getresponse()
+        text = response.read().decode()
+        if response.getheader("Content-Type", "").startswith("application/json"):
+            return response.status, json.loads(text)
+        return response.status, text
+    finally:
+        conn.close()
+
+
+class Recorder:
+    """An estimate function that records what ran and holds each call until the gate opens."""
+
+    def __init__(self):
+        self.started, self.gate, self.ran = threading.Event(), threading.Event(), []
+
+    def __call__(self, params):
+        self.started.set()
+        self.gate.wait(5)
+        self.ran.append(params["n"])
+        return params["n"]
+
+
+class Estimator(unittest.TestCase):
+    def test_a_newer_request_supersedes_the_clients_queued_one(self):
+        fn = Recorder()
+        e = estimates.Estimator(fn)
+        self.addCleanup(e.close)
+        first = e.submit({"n": 1}, client="slider")
+        self.assertTrue(fn.started.wait(5))  # 1 is running: it must not be interrupted
+        second, third = (e.submit({"n": n}, client="slider") for n in (2, 3))
+        fn.gate.set()
+        self.assertEqual((first.result(5), third.result(5)), (1, 3))
+        with self.assertRaises(estimates.Superseded):
+            second.result(5)
+        self.assertEqual(fn.ran, [1, 3])
+
+    def test_requests_without_a_client_all_run(self):
+        e = estimates.Estimator(lambda p: p["n"])
+        self.addCleanup(e.close)
+        self.assertEqual([f.result(5) for f in [e.submit({"n": n}) for n in range(3)]], [0, 1, 2])
+
+    def test_other_clients_are_not_superseded(self):
+        fn = Recorder()
+        e = estimates.Estimator(fn)
+        self.addCleanup(e.close)
+        e.submit({"n": 0})
+        self.assertTrue(fn.started.wait(5))
+        a, b = e.submit({"n": 1}, client="a"), e.submit({"n": 2}, client="b")
+        fn.gate.set()
+        self.assertEqual((a.result(5), b.result(5)), (1, 2))
+
+    def test_low_priority_runs_after_every_normal_request(self):
+        fn = Recorder()
+        e = estimates.Estimator(fn)
+        self.addCleanup(e.close)
+        e.submit({"n": 0})
+        self.assertTrue(fn.started.wait(5))
+        low = e.submit({"n": 1}, low=True)
+        normal = [e.submit({"n": n}) for n in (2, 3)]
+        fn.gate.set()
+        low.result(5)
+        self.assertEqual([f.result(5) for f in normal], [2, 3])
+        self.assertEqual(fn.ran, [0, 2, 3, 1])
+
+    def test_errors_reach_the_caller(self):
+        e = estimates.Estimator(core.estimate)
+        self.addCleanup(e.close)
+        with self.assertRaisesRegex(ValueError, "rate is at least"):
+            e.submit({"item": "electronic-circuit", "rate": 0}).result(30)
+
+
+class Http(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.service = Service()
+        cls.port, cls.stop = serve(cls.service)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop()
+        cls.service.estimator.close()
+
+    def test_an_estimate_over_http_is_the_cores(self):
+        status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 5}})
+        self.assertEqual((status, body["power"]), (200, core.estimate({"item": "electronic-circuit", "rate": 5})["power"]))
+
+    def test_a_bad_rate_is_a_400_with_the_reason(self):
+        status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 0}})
+        self.assertEqual(status, 400)
+        self.assertIn("rate is at least", body["error"])
+
+    def test_a_malformed_body_is_a_400(self):
+        for body in ([], {"params": ["item"]}, {"params": {}, "client": 5}):
+            with self.subTest(body):
+                status, answer = request(self.port, "POST", "/api/estimate", body)
+                self.assertEqual(status, 400)
+                self.assertIn("error", answer)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("POST", "/api/estimate", body="{not json")
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
+
+    def test_the_items_are_the_cores(self):
+        self.assertEqual(request(self.port, "GET", "/api/items"), (200, list(core.items())))
+
+    def test_only_the_services_own_host_is_served(self):
+        self.assertEqual(request(self.port, "GET", "/api/items", headers={"Host": f"localhost:{self.port}"})[0], 200)
+        for host in ("evil.example", f"evil.example:{self.port}", f"127.0.0.1:{self.port + 1}", "127.0.0.1"):
+            with self.subTest(host):
+                self.assertEqual(request(self.port, "GET", "/api/items", headers={"Host": host})[0], 403)
+                self.assertEqual(request(self.port, "POST", "/mcp", {}, headers={"Host": host})[0], 403)
+
+    def test_foreign_origins_are_refused(self):
+        self.assertEqual(request(self.port, "GET", "/api/items", headers={"Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
+        for origin in ("http://evil.example", "null", f"http://127.0.0.1:{self.port + 1}", f"https://localhost:{self.port}"):
+            with self.subTest(origin):
+                self.assertEqual(request(self.port, "GET", "/api/items", headers={"Origin": origin})[0], 403)
+                self.assertEqual(request(self.port, "POST", "/mcp", {}, headers={"Origin": origin})[0], 403)
+
+    def test_the_page_carries_the_token(self):
+        self.assertIn(self.service.token, request(self.port, "GET", "/")[1])
+
+    def test_the_token_is_required_where_asked(self):
+        def req(headers):
+            return Request({"type": "http", "method": "POST", "path": "/", "headers": headers})
+
+        require_token(req([(b"x-ghostwriter-token", self.service.token.encode())]), self.service)
+        for headers in ([], [(b"x-ghostwriter-token", b"wrong")], [(b"x-ghostwriter-token", "é".encode())]):
+            with self.subTest(headers), self.assertRaises(Exception) as caught:
+                require_token(req(headers), self.service)
+            self.assertEqual(caught.exception.status_code, 403)
