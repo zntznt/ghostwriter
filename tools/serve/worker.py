@@ -12,7 +12,7 @@ class Cancelled(Exception):
 
 
 class JobFailed(Exception):
-    """The task failed in the worker: the ValueError's text, or "worker crashed"."""
+    """The task failed in the worker: the exception's text, or "worker crashed" when the process died."""
 
 
 GRACE = 5  # seconds a stopped worker has to quit its game server before its group is killed
@@ -39,7 +39,9 @@ def _serve(conn):
         except ValueError as e:
             conn.send(("error", str(e)))
             continue
-        # Anything else ends the process: the parent reports "worker crashed".
+        except Exception as e:  # a failed task, not a dead worker: "worker crashed" is for the process dying
+            conn.send(("error", f"{type(e).__name__}: {e}"))
+            continue
         conn.send(("done", result))
 
 

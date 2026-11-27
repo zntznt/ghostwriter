@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from draftsman.data import fluids, items as item_data
+from draftsman.data import entities, fluids, items as item_data
 
 from generators import production
 from tools.check import check
@@ -33,6 +33,29 @@ BUILDABLE = ("production", "factory", "assembly_row", "fluid_row", "fluid_block"
 # production.solve's settings an estimate takes.
 SETTINGS = ("item", "rate", "machine", "belt", "smelt", "furnace", "raw", "oil", "research", "modules", "beacons",
             "casting")
+
+
+# Settings that name an entity, and what that entity is: a wrong name is otherwise a KeyError deep in a solve or build.
+NAMED = {"belt": lambda e: e["type"] == "transport-belt",
+         "furnace": lambda e: e["type"] == "furnace" and "smelting" in e.get("crafting_categories", ())}
+
+
+def check_names(params: dict) -> None:
+    """Refuse (ValueError) a belt or furnace that isn't one."""
+    for key, kind in NAMED.items():
+        if key in params:
+            known = sorted(n for n, e in entities.raw.items() if kind(e))
+            if params[key] not in known:
+                raise ValueError(f"{key} is one of {', '.join(known)}, not {params[key]!r}")
+
+
+@contextlib.contextmanager
+def refused():
+    """A KeyError or TypeError from settings a solve or generator can't take becomes a ValueError with its text."""
+    try:
+        yield
+    except (KeyError, TypeError) as e:
+        raise ValueError(f"a setting has the wrong name or type: {type(e).__name__}: {e}") from None
 
 
 def cast(value):
@@ -228,14 +251,16 @@ def run_build(name: str, params: dict, validate: bool, phase: Callable[[str], No
     generator's stderr becomes summary. Keys starting with _ stay in the service."""
     build_key(name, params)  # refuses what isn't buildable
     params = {k: cast(v) for k, v in params.items()}
+    check_names(params)
     phase("building")
     err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        # The chain test always: a later validate of this build checks what validate=True does.
-        g = gen(name, params, chain=True, phase=phase)
-    if has_errors(g.problems):
-        raise ValueError("; ".join(g.problems))
-    steps = built_steps(name, params)
+    with refused():
+        with contextlib.redirect_stderr(err):
+            # The chain test always: a later validate of this build checks what validate=True does.
+            g = gen(name, params, chain=True, phase=phase)
+        if has_errors(g.problems):
+            raise ValueError("; ".join(g.problems))
+        steps = built_steps(name, params)
     check = None
     if validate and _game():
         phase("validating")
@@ -288,7 +313,9 @@ def estimate(params: dict) -> dict:
         raise ValueError("rate is a finite number, not one that large") from None
     if not math.isfinite(params["rate"]):
         raise ValueError(f"rate is a finite number, not {rate!r}")
-    steps, inputs = production.solve(**params)
+    check_names(params)
+    with refused():
+        steps, inputs = production.solve(**params)
     marks = production.breakpoints(steps, params["rate"])
     nearest = min((b for b in marks if b["machines_at"] is not None), key=lambda b: b["machines_at"], default=None)
     return {"steps": [step_json(s) for s in steps], "inputs": inputs, "power": production.power_lines(steps),

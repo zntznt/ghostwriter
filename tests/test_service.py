@@ -122,6 +122,9 @@ class Estimate(unittest.TestCase):
 
     def test_bad_inputs_are_value_errors(self):
         for params in ({"rate": 1}, {"item": "electronic-circuit"}, {"item": ["electronic-circuit"], "rate": 1},
+                       {"item": "electronic-circuit", "rate": 1, "belt": "nope"},
+                       {"item": "iron-plate", "rate": 1, "furnace": "nope", "smelt": 1},
+                       {"item": "electronic-circuit", "rate": 1, "beacons": [1]},
                        {"item": "electronic-circuit", "rate": None}, {"item": "electronic-circuit", "rate": True},
                        {"item": "electronic-circuit", "rate": "fast"}, {"item": "electronic-circuit", "rate": [5]},
                        {"item": "electronic-circuit", "rate": float("inf")},
@@ -316,6 +319,12 @@ class Http(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("rate is at least", body["error"])
 
+    def test_a_bad_belt_is_a_400_with_the_reason(self):
+        status, body = request(self.port, "POST", "/api/estimate",
+                               {"params": {"item": "electronic-circuit", "rate": 1, "belt": "nope"}})
+        self.assertEqual(status, 400)
+        self.assertIn("belt is one of", body["error"])
+
     def test_a_malformed_body_is_a_400(self):
         for body in ([], {"params": ["item"]}, {"params": {}, "client": 5}):
             with self.subTest(body):
@@ -450,6 +459,9 @@ class Mcp(unittest.TestCase):
         got = self.call("estimate", params={"item": "electronic-circuit", "rate": 0})
         self.assertTrue(got["isError"])
         self.assertIn("rate is at least", got["content"][0]["text"])
+        got = self.call("estimate", params={"item": "electronic-circuit", "rate": 1, "belt": "nope"})
+        self.assertTrue(got["isError"])
+        self.assertIn("belt is one of", got["content"][0]["text"])
         got = self.call("job", id="nope")
         self.assertTrue(got["isError"])
         self.assertIn("no such job", got["content"][0]["text"])
@@ -724,6 +736,17 @@ class Builds(unittest.TestCase):
         job = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 0}))
         self.assertEqual(job["state"], "failed", job)
         self.assertIn("rate is at least", job["error"])
+
+    def test_a_bad_name_or_type_fails_the_job_and_keeps_the_worker(self):
+        wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 3}))
+        worker = self.jobs._worker._proc
+        for params, reason in (({"belt": "nope"}, "belt is one of"), ({"machines": "abc"}, "wrong name or type")):
+            with self.subTest(params):
+                job = wait(self.jobs, self.jobs.build("assembly_row", params))
+                self.assertEqual(job["state"], "failed", job)
+                self.assertIn(reason, job["error"])
+        self.assertIs(self.jobs._worker._proc, worker)
+        self.assertTrue(worker.is_alive())
 
     def test_cancel_stops_a_running_build(self):
         job_id = self.jobs.build("factory", {"item": "logistic-science-pack", "rate": 1})  # about 69 s
