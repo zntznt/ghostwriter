@@ -44,12 +44,33 @@ import sys
 import time
 import warnings
 from collections import Counter
+from collections.abc import Callable
 
 from draftsman.data import entities, items
 
 from generators import crusher_row, production, recycler_row
 from tools import rates
-from validator.rcon import Rcon
+from validator.rcon import Rcon, RconError
+
+NOT_LISTENING = ("Nothing is listening for RCON at {target}. RCON only works on a dedicated server: run factorio "
+                 "--start-server <your save> --rcon-port {port} --rcon-password <your password>, and join it from the game.")
+WRONG_PASSWORD = ("The game at {target} refused the RCON password. Use the same password as its --rcon-password "
+                  "launch option (set GHOSTWRITER_RCON_PASSWORD, or the service's password).")
+UNEXPECTED = ("The game at {target} answered with something ghostwriter doesn't expect, so it sent nothing more. "
+              "The reply began: {reply}")
+
+
+class NotRun(RuntimeError):
+    """The game answered a query with something other than its result, so it can't be trusted to have run."""
+
+    def __init__(self, reply: str):
+        super().__init__(f"unexpected reply: {reply[:200]}")
+        self.reply = reply
+
+
+class ObserveError(RuntimeError):
+    """Why the game couldn't be observed, in plain words for the player."""
+
 
 RESEARCH = r"""/sc local n = 0
 for i = 1, 99 do
@@ -123,7 +144,7 @@ def observe(rcon, seconds: float = 30, area=None, stuck: float = 10) -> list[dic
     first = _query(rcon, SNAPSHOT)
     end, samples, next_sample = first["tick"] + round(seconds * 60), [], first["tick"]
     last, since = first["tick"], time.monotonic()
-    while (tick := int(rcon.command(TICK))) < end:
+    while (tick := _query(rcon, TICK, int)) < end:
         if tick >= next_sample:
             samples.append(_query(rcon, STATUSES))
             next_sample = tick + 60
@@ -135,12 +156,45 @@ def observe(rcon, seconds: float = 30, area=None, stuck: float = 10) -> list[dic
     return report(first, _query(rcon, SNAPSHOT), samples, area)
 
 
-def _query(rcon, lua: str) -> dict:
+def _query(rcon, lua: str, kind: type = dict):
+    """The query's JSON result, of type `kind`; NotRun for any other reply."""
     reply = rcon.command(lua.replace("\n", " "))
     try:
-        return json.loads(reply)
+        value = json.loads(reply)
     except json.JSONDecodeError:
-        raise RuntimeError(f"unexpected reply: {reply[:500]}") from None
+        raise NotRun(reply) from None
+    if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+        raise NotRun(reply)
+    return value
+
+
+def observe_target(host: str, port: int, password: str, seconds: float = 30, area=None, suggest: int = 0,
+                   target: str = "actual", belt: str = "turbo-transport-belt", research: str = "auto",
+                   opened: Callable[[Rcon], None] | None = None) -> dict:
+    """{"state": "done", "groups": [...]}: observe() of the game at host:port, then suggest() for the top
+    `suggest` problems sized for `research` ("auto": the game's); ObserveError, in plain words, where it can't."""
+    where = f"{host}:{port}"
+    try:
+        rcon = Rcon(host, port, password)
+    except ConnectionRefusedError:
+        raise ObserveError(NOT_LISTENING.format(target=where, port=port)) from None
+    except RconError as e:
+        if str(e) != "RCON authentication failed":
+            raise
+        raise ObserveError(WRONG_PASSWORD.format(target=where)) from None
+    try:
+        if opened:
+            opened(rcon)
+        groups = observe(rcon, seconds, area)
+        if research == "auto":
+            research = measured_research(_query(rcon, RESEARCH, int))
+    except NotRun as e:
+        raise ObserveError(UNEXPECTED.format(target=where, reply=e.reply[:200])) from None
+    finally:
+        rcon.close()
+    if suggest:
+        groups = globals()["suggest"](groups, target, belt, research, suggest)  # the parameter hides the function
+    return {"state": "done", "groups": groups}
 
 
 def _list(value) -> list:
@@ -485,15 +539,12 @@ def main(argv=None) -> int:
             area = ()
         if len(area) != 4:
             ap.error("--area takes x1,y1,x2,y2")
-    rcon = Rcon(args.host, args.port, args.password)
     try:
-        groups = observe(rcon, args.seconds, area)
-        if args.research == "auto":
-            args.research = measured_research(_query(rcon, RESEARCH))
-    finally:
-        rcon.close()
-    if args.suggest:
-        groups = suggest(groups, args.target, args.belt, args.research, args.suggest)
+        groups = observe_target(args.host, args.port, args.password, args.seconds, area, args.suggest, args.target,
+                                args.belt, args.research)["groups"]
+    except ObserveError as e:
+        print(e, file=sys.stderr)
+        return 1
     print(json.dumps(groups, indent=1) if args.json else "\n".join(lines(groups, args.all)))
     return 0
 

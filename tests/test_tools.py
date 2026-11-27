@@ -6,11 +6,13 @@ import inspect
 import io
 import json
 import math
+import socket
 import tempfile
 import unittest
 import warnings
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 from draftsman.blueprintable import Blueprint, BlueprintBook, DeconstructionPlanner, UpgradePlanner
 
@@ -23,6 +25,8 @@ from tools.codec import CodecError, decode, encode, root_key
 from tools.factorio import data_dir
 from tools.library import entries, is_entry, load_book, plan_path, save
 from tools.settings import game_settings, known, registry
+from validator.rcon import RconError
+from validator.server import _free_port
 from validator.tests_file import library_tests
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -4066,6 +4070,112 @@ class Suggest(unittest.TestCase):
         self.assertEqual(sum("suggestion" in g for g in groups), 1)
         self.assertIn("suggestions: 1 to build, 0 with no generator fitting; 0 problems a layout can't fix, 2 more "
                       "not tried", "\n".join(observe.lines(groups)))
+
+
+class FakeRcon:
+    """An Rcon that answers each command with reply(text), and keeps what was sent."""
+
+    def __init__(self, host, port, password, reply):
+        self.host, self.port, self.reply, self.sent = host, port, reply, []
+
+    def command(self, text: str) -> str:
+        self.sent.append(text)
+        return self.reply(text)
+
+    def close(self):
+        pass
+
+    @staticmethod
+    def game(machines, statuses):
+        """A reply for a game of Observe.machines data: the first snapshot finished nothing, later
+        ones their crafts; statuses(m, tick) as Observe.report; each TICK 30 ticks on; research 0."""
+        tick, snapshots = [0], [0]
+
+        def reply(text):
+            if "machines = {}" in text:
+                snapshots[0] += 1
+                return json.dumps({"tick": tick[0], "machines": [
+                    dict(m, finished=c if snapshots[0] > 1 else 0) for m, c in machines]})
+            if "statuses = {}" in text:
+                return json.dumps({"tick": tick[0], "statuses": {str(m["unit"]): statuses(m, tick[0])
+                                                                 for m, _ in machines}})
+            if text.endswith("rcon.print(game.tick)"):
+                tick[0] += 30
+                return str(tick[0])
+            return "0"
+        return reply
+
+
+def _warning() -> str:
+    """The reply a plain save gives its first /sc, as recorded in game."""
+    path = FIXTURES / "rcon_achievements.json"
+    if not path.exists():
+        raise unittest.SkipTest("no recorded achievements fixture")
+    return json.loads(path.read_text())["warning"]
+
+
+class ObserveReplies(unittest.TestCase):
+    """The observer sends nothing more after a reply it doesn't expect, and says why in plain words."""
+
+    def test_the_warning_is_not_run(self):
+        from tools import observe
+
+        warning = _warning()
+        rcon = FakeRcon("h", 1, "p", lambda t: warning)
+        with self.assertRaises(observe.NotRun) as e:
+            observe.observe(rcon, 1)
+        self.assertEqual((e.exception.reply, sum(t.startswith("/sc") for t in rcon.sent)), (warning, 1))
+
+    def test_replies_of_the_wrong_shape_are_not_run(self):
+        from tools import observe
+
+        for query, kind, reply in ((observe.SNAPSHOT, dict, "[]"), (observe.SNAPSHOT, dict, "5"),
+                                   (observe.TICK, int, "abc"), (observe.TICK, int, "true"), (observe.TICK, int, ""),
+                                   (observe.TICK, int, "1.5")):
+            with self.subTest(reply=reply), self.assertRaises(observe.NotRun):
+                observe._query(FakeRcon("h", 1, "p", lambda t: reply), query, kind)
+
+    def test_a_target_that_refuses_says_so_in_plain_words(self):
+        from tools import observe
+
+        warning = _warning()
+        with mock.patch.object(observe, "Rcon", lambda h, p, pw: FakeRcon(h, p, pw, lambda t: warning)), \
+                self.assertRaisesRegex(observe.ObserveError, "doesn't expect"):
+            observe.observe_target("127.0.0.1", 27015, "pw", seconds=1)
+
+    def test_a_game_that_answers_is_observed(self):
+        from tools import observe
+
+        reply = FakeRcon.game(Observe.machines(1, "electronic-circuit", 4, 0.75, 1), lambda m, t: "working")
+        with mock.patch.object(observe, "Rcon", lambda h, p, pw: FakeRcon(h, p, pw, reply)):
+            got = observe.observe_target("127.0.0.1", 27015, "pw", seconds=1)
+        self.assertEqual(got["state"], "done")
+        self.assertEqual(got["groups"][0]["recipe"], "electronic-circuit")
+
+    def test_nothing_listening_says_which_launch_options(self):
+        from tools import observe
+
+        with self.assertRaisesRegex(observe.ObserveError, "--rcon-port"):
+            observe.observe_target("127.0.0.1", _free_port(socket.SOCK_STREAM), "pw", seconds=1)
+
+    def test_a_wrong_password_says_so(self):
+        from tools import observe
+
+        def refuse(*a):
+            raise RconError("RCON authentication failed")
+        with mock.patch.object(observe, "Rcon", refuse), \
+                self.assertRaisesRegex(observe.ObserveError, "refused the RCON password"):
+            observe.observe_target("127.0.0.1", 27015, "pw")
+
+    def test_the_cli_tells_the_player_what_to_do(self):
+        from tools import observe
+
+        warning, err = _warning(), io.StringIO()
+        with mock.patch.object(observe, "Rcon", lambda h, p, pw: FakeRcon(h, p, pw, lambda t: warning)), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(observe.main(["--password", "pw", "--seconds", "1"]), 1)
+        self.assertIn("doesn't expect", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":
