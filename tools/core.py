@@ -1,12 +1,16 @@
 """The CLI's build, check and validate sequences, without printing or exiting:
 shared by tools.bp and the service."""
 
+import functools
 import importlib
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from draftsman.data import fluids, items as item_data
+
+from generators import production
 from tools.check import check
 from tools.codec import decode, read_input
 from tools.library import load_book
@@ -18,6 +22,9 @@ from validator.validate import validate as validate_blueprint
 
 ROOT = Path(__file__).resolve().parent.parent
 LIBRARY = ROOT / "library"
+# production.solve's settings an estimate takes.
+SETTINGS = ("item", "rate", "machine", "belt", "smelt", "furnace", "raw", "oil", "research", "modules", "beacons",
+            "casting")
 
 
 def cast(value):
@@ -154,3 +161,36 @@ def library_items(srcs: list[str]) -> list[tuple]:
                 tests = load_tests(tests_path(path), data)
             items.append((label if len(srcs) > 1 else "", data, *_split(tests)))
     return items
+
+
+def step_json(s: production.Step) -> dict:
+    return {"item": s.item, "demand": s.demand, "generator": s.generator, "params": s.params, "rows": s.rows,
+            "rate": s.rate, "full": s.full, "machines": production.machines(s), "watts": production.watts(s),
+            "note": s.note, "tradeoff": s.tradeoff}
+
+
+def estimate(params: dict) -> dict:
+    """What production.solve plans for the settings (no fused cells), its power, and the
+    rates at which each step grows (breakpoints); next is the nearest of those."""
+    for k in params:
+        if k not in SETTINGS:
+            raise ValueError(f"unknown setting {k}")
+    params = {k: cast(v) for k, v in params.items()}
+    steps, inputs = production.solve(**params)
+    marks = production.breakpoints(steps, float(params["rate"]))
+    nearest = min((b for b in marks if b["machines_at"] is not None), key=lambda b: b["machines_at"], default=None)
+    return {"steps": [step_json(s) for s in steps], "inputs": inputs, "power": production.power_lines(steps),
+            "watts": sum(map(production.watts, steps)), "range": {"min": production.MIN_RATE, "max": None},
+            "breakpoints": marks, "next": nearest and {"rate": nearest["machines_at"], "item": nearest["item"]}}
+
+
+@functools.cache
+def items() -> list[str]:
+    """Every item and fluid production.solve can plan, sorted."""
+    def plannable(name):
+        try:
+            return production._how(name, production.MACHINES, 1, "steel-furnace", set(), oil=1) is not None
+        except ValueError:
+            return False
+
+    return sorted(n for n in {*item_data.raw, *fluids.raw} if plannable(n))

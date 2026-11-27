@@ -47,6 +47,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
+MIN_RATE = 0.01  # below about 1e-9 of a row's rate, _size plans 0 rows
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
 # only when petroleum gas is all that's needed, see _oil), oil=advanced is the
@@ -77,6 +78,7 @@ class Step:
     rate: float  # rated per row
     tradeoff: tuple[int, float] | None = None  # where beacons were weighed: the tiles and W they add
     note: str = ""  # why a faster machine that crafts the item wasn't used
+    full: float | None = None  # one full row's rate (sides=2); None for a fluid block
 
 
 def solve(item: str, rate: float, machine="assembling-machine-2", belt="transport-belt", smelt=0,
@@ -93,6 +95,8 @@ def solve(item: str, rate: float, machine="assembling-machine-2", belt="transpor
     for what foundries cast (CASTING); a by-product (lava's stone) is a negative input."""
     if machine not in MACHINES:
         raise ValueError(f"machine is one of {MACHINES}")
+    if float(rate) < MIN_RATE:
+        raise ValueError(f"rate is at least {MIN_RATE:g}/s, not {rate!r}")
     rates.check_modules(modules)
     rates.check_beacon_modules(beacons)
     oil = oil or 0  # the CLI's oil= arrives as ""
@@ -348,7 +352,7 @@ def _size(item, demand, how, belt, furnace, tiers, extra=None) -> Step:
                 params = {**base, "sides": 1, count_key: 1}
             else:
                 params = {**base, "sides": 2, count_key: math.ceil(share / 2 / per_machine[2] - 1e-9)}
-            step = Step(item, demand, kind, params, rows, _rated(kind, params))
+            step = Step(item, demand, kind, params, rows, _rated(kind, params), full=full)
         except ValueError as e:
             errors.append(str(e))
             continue
@@ -376,6 +380,27 @@ def watts(s: Step) -> float:
     """Average electric W of a step's rows making its demand."""
     p = GENERATORS[s.generator].plan(**s.params)
     return s.rows * p.watts(min(1.0, s.demand / (s.rows * s.rate))) if s.rate else 0.0
+
+
+def machines(s: Step) -> int:
+    """Machines in all of a step's rows."""
+    if s.generator == "fluid_block":
+        return s.rows * s.params["machines"]
+    # shortcut: a cell counts its consumers only; count producers when the UI shows cell steps.
+    count = s.params.get("machines") or s.params.get("furnaces") or s.params.get("consumers")
+    return s.rows * s.params["sides"] * count
+
+
+def breakpoints(steps: list[Step], rate: float) -> list[dict]:
+    """Per step, the target rate past which it needs more machines (machines_at) or more
+    rows (rows_at): where its demand outgrows what its rows (or full rows) make. None for
+    both where the step has no demand."""
+    out = []
+    for s in steps:
+        need = s.demand * SLACK
+        out.append({"item": s.item, "machines_at": rate * s.rows * s.rate / need if need else None,
+                    "rows_at": rate * s.rows * s.full / need if need and s.full else None})
+    return out
 
 
 def power_lines(steps: list[Step]) -> list[str]:
@@ -534,7 +559,7 @@ def _cell_step(p: Step, c: Step, belt: str) -> Step:
         params = {**base, "sides": 1, "consumers": 1}
     else:
         params = {**base, "sides": 2, "consumers": math.ceil(share / 2 / per - 1e-9)}
-    return Step(c.item, c.demand, "cell", params, rows, _rated("cell", params))
+    return Step(c.item, c.demand, "cell", params, rows, _rated("cell", params), full=full)
 
 
 def parts(item="electronic-circuit", rate=5, machine="assembling-machine-2", belt="transport-belt", smelt=0,

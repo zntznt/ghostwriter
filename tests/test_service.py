@@ -62,3 +62,47 @@ class Core(unittest.TestCase):
     def test_gen_casts_string_params(self):
         self.assertEqual(core.gen("production", {"item": "iron-gear-wheel", "rate": "1", "oil": ""}).data,
                          core.gen("production", {"item": "iron-gear-wheel", "rate": 1}).data)
+
+class Estimate(unittest.TestCase):
+    def test_an_estimate_is_the_plain_solve(self):
+        e = core.estimate({"item": "electronic-circuit", "rate": "5"})
+        steps, inputs = production.solve("electronic-circuit", 5)
+        self.assertEqual([(s["item"], s["rows"], s["params"]) for s in e["steps"]],
+                         [(s.item, s.rows, s.params) for s in steps])
+        self.assertEqual(e["inputs"], inputs)
+        self.assertEqual(e["power"], production.power_lines(steps))
+        self.assertEqual(e["range"], {"min": production.MIN_RATE, "max": None})
+
+    def test_rates_under_the_floor_are_refused(self):
+        for rate in (0, -1, production.MIN_RATE / 2):
+            with self.subTest(rate), self.assertRaisesRegex(ValueError, "rate is at least"):
+                core.estimate({"item": "electronic-circuit", "rate": rate})
+        production.solve("electronic-circuit", production.MIN_RATE)  # the floor itself plans
+
+    def test_unknown_settings_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "unknown setting speed"):
+            core.estimate({"item": "electronic-circuit", "rate": 1, "speed": 2})
+
+    def test_a_step_changes_just_past_its_breakpoint_and_not_before(self):
+        rate = 5
+        e = core.estimate({"item": "electronic-circuit", "rate": rate})
+        for b, s in zip(e["breakpoints"], e["steps"]):
+            with self.subTest(b["item"]):
+                self.assertGreater(b["machines_at"], rate)
+                before = {x.item: x for x in production.solve("electronic-circuit", b["machines_at"] * 0.999)[0]}
+                after = {x.item: x for x in production.solve("electronic-circuit", b["machines_at"] * 1.001)[0]}
+                self.assertEqual((before[s["item"]].rows, before[s["item"]].params), (s["rows"], s["params"]))
+                self.assertNotEqual((after[s["item"]].rows, after[s["item"]].params), (s["rows"], s["params"]))
+        self.assertEqual(e["next"]["rate"], min(b["machines_at"] for b in e["breakpoints"]))
+
+    def test_full_rows_rate_at_least_the_built_ones(self):
+        steps, _ = production.solve("plastic-bar", 5, oil=1)
+        for s in steps:
+            self.assertTrue(s.full is None if s.generator == "fluid_block" else s.full >= s.rate, s)
+
+    def test_items_lists_what_can_be_planned(self):
+        names = core.items()
+        for name in ("electronic-circuit", "iron-plate", "petroleum-gas", "utility-science-pack"):
+            self.assertIn(name, names)
+        for name in ("iron-ore", "wood", "crude-oil"):
+            self.assertNotIn(name, names)
