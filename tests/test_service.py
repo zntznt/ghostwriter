@@ -4,6 +4,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -455,3 +456,28 @@ class Builds(unittest.TestCase):
         self.assertTrue(job["result"]["check"]["ok"], job)
         again = wait(self.jobs, self.jobs.validate(job=job["id"]), timeout=600)
         self.assertTrue(again["result"]["check"]["ok"], again)
+
+    @unittest.skipUnless(locate() or os.environ.get("GHOSTWRITER_REQUIRE_FACTORIO"), "needs a Factorio executable")
+    def test_validating_a_job_runs_the_chain_test(self):
+        job = wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 3}))
+        check = wait(self.jobs, self.jobs.validate(job=job["id"]), timeout=600)["result"]["check"]
+        self.assertIn("chain", [r["label"] for r in check["items"]])
+
+    @unittest.skipUnless(locate() or os.environ.get("GHOSTWRITER_REQUIRE_FACTORIO"), "needs a Factorio executable")
+    def test_cancel_while_validating_stops_the_game(self):
+        def games():
+            return set(subprocess.run(["pgrep", "-x", "factorio"], capture_output=True, text=True).stdout.split())
+
+        before = games()
+        job_id = self.jobs.build("production", {"item": "logistic-science-pack", "rate": 1}, validate=True)
+        deadline = time.monotonic() + 120
+        while not games() - before:
+            self.assertLess(time.monotonic(), deadline, "the game server never started")
+            self.assertNotIn(self.jobs.get(job_id)["state"], ("done", "failed"))
+            time.sleep(0.1)
+        self.jobs.cancel(job_id)
+        self.assertEqual(wait(self.jobs, job_id, timeout=10)["state"], "cancelled")
+        deadline = time.monotonic() + 10
+        while games() - before and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(games() - before, set())

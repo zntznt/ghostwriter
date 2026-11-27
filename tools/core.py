@@ -230,7 +230,8 @@ def run_build(name: str, params: dict, validate: bool, phase: Callable[[str], No
     phase("building")
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        g = gen(name, params, chain=validate, phase=phase)
+        # The chain test always: a later validate of this build checks what validate=True does.
+        g = gen(name, params, chain=True, phase=phase)
     if has_errors(g.problems):
         raise ValueError("; ".join(g.problems))
     steps = built_steps(name, params)

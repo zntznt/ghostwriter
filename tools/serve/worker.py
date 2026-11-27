@@ -1,5 +1,8 @@
 """One long-lived build process (spawned, with its own memo), killed to cancel and restarted on the next call."""
 import multiprocessing
+import os
+import signal
+import sys
 import threading
 from typing import Callable
 
@@ -12,7 +15,14 @@ class JobFailed(Exception):
     """The task failed in the worker: the ValueError's text, or "worker crashed"."""
 
 
+GRACE = 5  # seconds a stopped worker has to quit its game server before its group is killed
+
+
 def _serve(conn):
+    if hasattr(os, "setsid"):
+        os.setsid()  # its own process group: stopping it stops the game server it started too
+    # SIGTERM unwinds the stack, so Server.__exit__ quits the game and removes its temp dir.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     from tools import core
 
     while True:
@@ -78,6 +88,13 @@ class BuildWorker:
 
     def _stop(self):
         if self._proc is not None:
+            self._proc.terminate()
+            self._proc.join(GRACE)
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(self._proc.pid, signal.SIGKILL)  # whatever of the group is left
+                except (ProcessLookupError, PermissionError):
+                    pass
             self._proc.kill()
             self._proc.join(5)
             self._conn.close()
