@@ -158,7 +158,10 @@ def observe(rcon, seconds: float = 30, area=None, stuck: float = 10) -> list[dic
 
 def _query(rcon, lua: str, kind: type = dict):
     """The query's JSON result, of type `kind`; NotRun for any other reply."""
-    reply = rcon.command(lua.replace("\n", " "))
+    command = lua.replace("\n", " ")
+    reply = rcon.command(command)
+    if reply == "":  # the refused first command: the achievements prompt is in the server log only
+        reply = rcon.command(command)
     try:
         value = json.loads(reply)
     except json.JSONDecodeError:

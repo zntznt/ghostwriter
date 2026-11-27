@@ -81,6 +81,8 @@ against their rated output, their status mix over the window, a one-line
 diagnosis, and anywhere the game's crafting speed or productivity differs from
 ghostwriter's model.
 
+Observing a game sends Lua console commands, which turns that save's achievements off for good (a Factorio rule).
+
 ```
 GHOSTWRITER_RCON_PASSWORD=secret .venv/bin/python -m tools.observe --port 27015 --seconds 30
 .venv/bin/python -m tools.observe --port 27015 --area -50,-50,50,50 --json   # one area, for a script or an AI

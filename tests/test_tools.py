@@ -4114,6 +4114,31 @@ def _warning() -> str:
     return json.loads(path.read_text())["warning"]
 
 
+class AchievementsPrompt(unittest.TestCase):
+    def test_a_refused_first_query_is_sent_again_once(self):
+        from tools import observe
+
+        replies = iter(["", '{"tick": 1, "machines": []}'])
+        fake = FakeRcon("127.0.0.1", 27015, "pw", lambda t: next(replies))
+        self.assertEqual(observe._query(fake, observe.SNAPSHOT), {"tick": 1, "machines": []})
+        self.assertEqual(len([m for m in fake.sent if m.startswith("/sc")]), 2)
+
+    def test_two_empty_replies_are_not_retried_forever(self):
+        from tools import observe
+
+        fake = FakeRcon("127.0.0.1", 27015, "pw", lambda t: "")
+        with self.assertRaises(observe.NotRun):
+            observe._query(fake, observe.SNAPSHOT)
+        self.assertEqual(len([m for m in fake.sent if m.startswith("/sc")]), 2)
+
+    def test_the_recorded_prompt_is_an_empty_reply(self):
+        # The retry rests on this; Task 1's probe re-checks it against the game.
+        path = FIXTURES / "rcon_achievements.json"
+        if not path.exists():
+            self.skipTest("no recorded achievements prompt")
+        self.assertEqual(json.loads(path.read_text())["warning"], "")
+
+
 class ObserveReplies(unittest.TestCase):
     """The observer sends nothing more after a reply it doesn't expect, and says why in plain words."""
 
@@ -4124,7 +4149,7 @@ class ObserveReplies(unittest.TestCase):
         rcon = FakeRcon("h", 1, "p", lambda t: warning)
         with self.assertRaises(observe.NotRun) as e:
             observe.observe(rcon, 1)
-        self.assertEqual((e.exception.reply, sum(t.startswith("/sc") for t in rcon.sent)), (warning, 1))
+        self.assertEqual((e.exception.reply, sum(t.startswith("/sc") for t in rcon.sent)), (warning, 2))
 
     def test_replies_of_the_wrong_shape_are_not_run(self):
         from tools import observe
