@@ -107,7 +107,9 @@ class Estimate(unittest.TestCase):
                        {"item": "electronic-circuit", "rate": "fast"}, {"item": "electronic-circuit", "rate": [5]},
                        {"item": "electronic-circuit", "rate": float("inf")},
                        {"item": "electronic-circuit", "rate": float("nan")},
-                       {"item": "electronic-circuit", "rate": "nan"}):
+                       {"item": "electronic-circuit", "rate": "nan"},
+                       {"item": "electronic-circuit", "rate": 10**400},
+                       {"item": "electronic-circuit", "rate": "1" + "0" * 400}):
             with self.subTest(params), self.assertRaises(ValueError):
                 core.estimate(params)
         with self.assertRaisesRegex(ValueError, "rate is at least"):

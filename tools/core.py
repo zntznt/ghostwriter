@@ -187,6 +187,8 @@ def estimate(params: dict) -> dict:
         params["rate"] = float(rate)
     except (TypeError, ValueError):
         raise ValueError(f"rate is a number, not {rate!r}") from None
+    except OverflowError:  # an int past float's range
+        raise ValueError("rate is a finite number, not one that large") from None
     if not math.isfinite(params["rate"]):
         raise ValueError(f"rate is a finite number, not {rate!r}")
     steps, inputs = production.solve(**params)
