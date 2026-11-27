@@ -27,8 +27,11 @@ it is needed. `--validate` runs every row's own flow test in game.
 """
 
 import functools
+import hashlib
+import importlib.metadata
 import math
 import sys
+from pathlib import Path
 from dataclasses import dataclass
 
 from draftsman.blueprintable import BlueprintBook
@@ -320,9 +323,9 @@ def _size(item, demand, how, belt, furnace, tiers, extra=None) -> Step:
     beaconed, extra = extra, {k: v for k, v in extra.items() if k != "beacons"}
     need = demand * SLACK
     if kind == "fluid_block":  # one block, as many machines as the demand needs
-        p = fluid_block.plan(recipe=r.name, belt=belt, **extra)
+        p = plan_of("fluid_block", {"recipe": r.name, "belt": belt, **extra})
         machines = math.ceil(need / (p.crafts * p.outputs[item]) - 1e-9)
-        p = fluid_block.plan(recipe=r.name, machines=machines, belt=belt, **extra)
+        p = plan_of("fluid_block", {"recipe": r.name, "machines": machines, "belt": belt, **extra})
         return Step(item, demand, kind, {"recipe": r.name, "machines": machines, "belt": belt, **extra}, 1,
                     p.rate(item))
     errors = []
@@ -378,7 +381,7 @@ def _size(item, demand, how, belt, furnace, tiers, extra=None) -> Step:
 
 def watts(s: Step) -> float:
     """Average electric W of a step's rows making its demand."""
-    p = GENERATORS[s.generator].plan(**s.params)
+    p = plan_of(s.generator, s.params)
     return s.rows * p.watts(min(1.0, s.demand / (s.rows * s.rate))) if s.rate else 0.0
 
 
@@ -425,9 +428,7 @@ def _beacons_per_machine(kind, machine, sides) -> int:
 
 def _row_area(s: Step) -> int:
     """Bounding-box tiles of a step's rows."""
-    from tools.density import density
-
-    return s.rows * density(GENERATORS[s.generator].build(**s.params).to_dict())[0]["area"]
+    return s.rows * row_area(s.generator, s.params)
 
 
 def _cast(recipe, belt, research=""):
@@ -466,8 +467,52 @@ def _crafts(machine, r) -> bool:
         return False
 
 
+_MEMO: dict = {}
+
+
+@functools.cache
+def data_key() -> str:
+    """A hash of what ratings depend on besides the code: the measured rates and draftsman's data."""
+    h = hashlib.sha256(rates.INSERTER_RATES.read_bytes())
+    h.update(importlib.metadata.version("factorio-draftsman").encode())
+    for f in sorted((Path(sys.modules["draftsman"].__file__).parent / "data").glob("*.pkl")):
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def clear_memo() -> None:
+    _MEMO.clear()
+    data_key.cache_clear()
+    rates._inserter_file.cache_clear()
+
+
+def _memo(key, make):
+    """make() once per key; a ValueError is kept and raised again (a failed fit costs as much to find)."""
+    if key not in _MEMO:
+        try:
+            _MEMO[key] = make()
+        except ValueError as e:
+            _MEMO[key] = e
+    if isinstance(_MEMO[key], ValueError):
+        raise _MEMO[key]
+    return _MEMO[key]
+
+
+def plan_of(kind: str, params: dict):
+    """GENERATORS[kind].plan(**params), remembered. The Plan is shared: callers must not mutate it."""
+    return _memo(("plan", kind, tuple(sorted(params.items())), data_key()), lambda: GENERATORS[kind].plan(**params))
+
+
+def row_area(kind: str, params: dict) -> int:
+    """Bounding-box tiles of one row."""
+    from tools.density import density
+
+    return _memo(("area", kind, tuple(sorted(params.items())), data_key()),
+                 lambda: density(GENERATORS[kind].build(**params).to_dict())[0]["area"])
+
+
 def _rated(kind, params) -> float:
-    p = GENERATORS[kind].plan(**params)
+    p = plan_of(kind, params)
     return p.sides * p.per_side
 
 

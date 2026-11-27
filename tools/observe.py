@@ -37,7 +37,6 @@ a group of better ones gets more machines than it needs, never fewer.
 """
 
 import argparse
-import functools
 import json
 import math
 import os
@@ -50,7 +49,6 @@ from draftsman.data import entities, items
 
 from generators import crusher_row, production, recycler_row
 from tools import rates
-from tools.density import density
 from validator.rcon import Rcon
 
 RESEARCH = r"""/sc local n = 0
@@ -360,24 +358,24 @@ def _sized(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> di
     need = rate * production.SLACK
     if kind == "fluid_block":  # one block, as many machines as it takes; it takes no beacons
         base = {k: v for k, v in base.items() if k != "beacons"}
-        params = {**base, "machines": math.ceil(need / _plan(kind, _key({**base, "machines": 1})).rate(item) - 1e-9)}
-        rows, made, machines = 1, _plan(kind, _key(params)).rate(item), params["machines"]
+        params = {**base, "machines": math.ceil(need / production.plan_of(kind, {**base, "machines": 1}).rate(item) - 1e-9)}
+        rows, made, machines = 1, production.plan_of(kind, params).rate(item), params["machines"]
     else:
         count = "furnaces" if kind == "smelting_column" else "machines"
-        rows = math.ceil(need / _rated(kind, {**base, "sides": 2}) - 1e-9)
+        rows = math.ceil(need / production._rated(kind, {**base, "sides": 2}) - 1e-9)
         share = need / rows
-        if share <= _rated(kind, {**base, "sides": 1, count: 1}) + 1e-9:
+        if share <= production._rated(kind, {**base, "sides": 1, count: 1}) + 1e-9:
             sides, n = 1, 1
         else:
-            sides, n = 2, math.ceil(share / _rated(kind, {**base, "sides": 2, count: 1}) - 1e-9)
+            sides, n = 2, math.ceil(share / production._rated(kind, {**base, "sides": 2, count: 1}) - 1e-9)
         params = {**base, "sides": sides, count: n}
-        made, machines = _rated(kind, params), rows * sides * n
+        made, machines = production._rated(kind, params), rows * sides * n
     command = f"python -m tools.bp gen {kind} " + " ".join(f"{k}={v}" for k, v in params.items())
     if rows > 1:
         command = _book(kind, base, item, rate, r) or f"{rows} rows of: {command}"
     return {"kind": "build", "generator": kind, "params": params, "rows": rows, "machines": machines,
-            "item": item, "target": rate, "rate": rows * made, "tiles": rows * _area(kind, _key(params)),
-            "watts": rows * _plan(kind, _key(params)).watts(min(1.0, rate / (rows * made))), "command": command}
+            "item": item, "target": rate, "rate": rows * made, "tiles": rows * production.row_area(kind, params),
+            "watts": rows * production.plan_of(kind, params).watts(min(1.0, rate / (rows * made))), "command": command}
 
 
 def _book(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> str:
@@ -395,26 +393,6 @@ def _book(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> str
     params = {"item": item, "rate": f"{rate:.4g}", **how, "belt": base["belt"], "raw": ",".join([*r.ingredients, *r.fluids]),
               **{k: base[k] for k in ("modules", "beacons", "research") if k in base}}
     return "python -m tools.bp gen production " + " ".join(f"{k}={v}" for k, v in params.items())
-
-
-def _key(params: dict) -> tuple:
-    return tuple(sorted(params.items()))
-
-
-@functools.cache
-def _plan(kind: str, params: tuple):
-    return production.GENERATORS[kind].plan(**dict(params))
-
-
-def _rated(kind: str, params: dict) -> float:
-    p = _plan(kind, _key(params))
-    return p.sides * p.per_side
-
-
-@functools.cache
-def _area(kind: str, params: tuple) -> int:
-    """Bounding-box tiles of one row."""
-    return density(production.GENERATORS[kind].build(**dict(params)).to_dict())[0]["area"]
 
 
 def _suggestion_text(g: dict) -> str:

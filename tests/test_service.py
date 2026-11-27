@@ -3,16 +3,18 @@ import http.client
 import io
 import json
 import socket
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import uvicorn
 from starlette.requests import Request
 
-from generators import production, smelting_column
-from tools import bp, core
+from generators import assembly_row, fluid_row, production, smelting_column
+from tools import bp, core, rates
 from tools.serve import estimates
 from tools.serve.app import Service, make_app, require_token
 from validator.server import _free_port
@@ -295,3 +297,46 @@ class Http(unittest.TestCase):
             with self.subTest(headers), self.assertRaises(Exception) as caught:
                 require_token(req(headers), self.service)
             self.assertEqual(caught.exception.status_code, 403)
+
+
+class Memo(unittest.TestCase):
+    def setUp(self):
+        production.clear_memo()
+
+    def test_a_rating_is_planned_once(self):
+        params = {"recipe": "electronic-circuit", "sides": 2}
+        with mock.patch.object(assembly_row, "plan", wraps=assembly_row.plan) as plan:
+            self.assertEqual(production._rated("assembly_row", params), production._rated("assembly_row", dict(params)))
+        self.assertEqual(plan.call_count, 1)
+
+    def test_a_failure_is_remembered_and_raised_again(self):
+        params = {"recipe": "processing-unit", "machine": "assembling-machine-3"}
+        with mock.patch.object(fluid_row, "plan", wraps=fluid_row.plan) as plan:
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "no layout fits"):
+                    production.plan_of("fluid_row", params)
+        self.assertEqual(plan.call_count, 1)
+
+    def test_the_key_follows_the_data_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "inserter_rates.json"
+            copy.write_bytes(rates.INSERTER_RATES.read_bytes())
+            with mock.patch.object(rates, "INSERTER_RATES", copy):
+                production.clear_memo()
+                before = production.data_key()
+                copy.write_bytes(copy.read_bytes() + b"\n")
+                production.clear_memo()
+                self.assertNotEqual(production.data_key(), before)
+        production.clear_memo()
+
+    def test_power_after_a_solve_plans_nothing_new(self):
+        steps, _ = production.solve("logistic-science-pack", 1)
+        with mock.patch.object(assembly_row, "plan", wraps=assembly_row.plan) as plan:
+            production.power_lines(steps)
+        self.assertEqual(plan.call_count, 0)
+
+    def test_a_row_is_measured_once(self):
+        params = {"recipe": "iron-gear-wheel", "sides": 2, "machines": 2}
+        with mock.patch.object(assembly_row, "build", wraps=assembly_row.build) as build:
+            self.assertEqual(production.row_area("assembly_row", params), production.row_area("assembly_row", params))
+        self.assertEqual(build.call_count, 1)
