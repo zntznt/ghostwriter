@@ -17,19 +17,22 @@ def config_path() -> Path:
 def load() -> dict:
     try:
         stored = json.loads(config_path().read_text())
-    except FileNotFoundError:
+    except (OSError, ValueError):  # missing or corrupt: start from the defaults, a save repairs it
         return dict(DEFAULT)
-    return {**DEFAULT, **stored}
+    return {**DEFAULT, **stored} if isinstance(stored, dict) else dict(DEFAULT)
 
 
 def save(cfg: dict) -> None:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # shortcut: on Windows the file relies on the user profile's default ACL; set one explicitly if the service runs on shared Windows machines.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # Write beside it and replace, so a crash mid-write never leaves a half file.
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(cfg))
-    os.chmod(path, 0o600)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def password(cfg: dict) -> str | None:

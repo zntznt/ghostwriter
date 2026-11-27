@@ -484,6 +484,17 @@ class Config(unittest.TestCase):
         config.set_password("s3cret")
         self.assertNotIn("s3cret", json.dumps(config.public(config.load())))
 
+    def test_a_corrupt_file_loads_as_the_defaults_and_a_save_repairs_it(self):
+        path = config.config_path()
+        for garbage in ("{not json", "[1, 2]", ""):
+            with self.subTest(garbage):
+                path.write_text(garbage)
+                self.assertEqual(config.load(), config.DEFAULT)
+                config.set_target("127.0.0.1", 27016)
+                self.assertEqual(config.load()["port"], 27016)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600) if os.name != "nt" else None
+                self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
     def test_the_default_target_and_the_launch_words(self):
         self.assertEqual(config.public(config.load()), {
             "host": "127.0.0.1", "port": 27015, "password_set": False,
