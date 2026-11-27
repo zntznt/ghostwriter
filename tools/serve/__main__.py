@@ -11,7 +11,11 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8765)
     port = ap.parse_args(argv).port
     print(f"ghostwriter service on http://127.0.0.1:{port}/ (MCP at /mcp)", flush=True)
-    uvicorn.run(make_app(Service(), port), host="127.0.0.1", port=port)
+    service = Service()
+    try:
+        uvicorn.run(make_app(service, port), host="127.0.0.1", port=port)
+    finally:  # uvicorn re-raises the stopping signal; close still stops the worker's game
+        service.close()
 
 
 if __name__ == "__main__":

@@ -517,6 +517,17 @@ class Mcp(unittest.TestCase):
 
 
 
+class Main(unittest.TestCase):
+    def test_a_stopped_service_is_closed(self):
+        from tools.serve import __main__ as serve_main
+
+        with mock.patch.object(serve_main, "Service") as service, mock.patch.object(serve_main, "make_app"), \
+                mock.patch.object(serve_main.uvicorn, "run", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            serve_main.main(["--port", "1"])
+        service.return_value.close.assert_called_once_with()
+
+
 class Config(unittest.TestCase):
     def setUp(self):
         self.addCleanup(isolate_config())
