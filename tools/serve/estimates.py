@@ -32,6 +32,14 @@ class Estimator:
         return future
 
     def close(self) -> None:
+        with self._lock:  # nothing queued may wait forever: cancel it, then stop the thread
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item[4] is not None:
+                    item[4].cancel()
         self._queue.put((-1, next(self._seq), None, None, None))
 
     def _run(self):

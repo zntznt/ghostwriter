@@ -235,6 +235,30 @@ class Estimator(unittest.TestCase):
             second.result(5)
         self.assertEqual(fn.ran, [1, 3])
 
+    def test_low_priority_work_waits_for_requests(self):
+        fn = Recorder()
+        e = estimates.Estimator(fn)
+        self.addCleanup(e.close)
+        first = e.submit({"n": "warm-1"}, low=True)
+        self.assertTrue(fn.started.wait(5))  # warm-1 runs at once and blocks on the gate
+        rest = [e.submit({"n": "warm-2"}, low=True), e.submit({"n": "asked"})]
+        fn.gate.set()
+        for f in [first, *rest]:
+            f.result(5)
+        self.assertEqual(fn.ran, ["warm-1", "asked", "warm-2"])
+
+    def test_close_resolves_what_is_still_queued(self):
+        fn = Recorder()
+        e = estimates.Estimator(fn)
+        running = e.submit({"n": 0})
+        self.assertTrue(fn.started.wait(5))
+        queued = e.submit({"n": 1})
+        e.close()
+        fn.gate.set()
+        self.assertEqual(running.result(5), 0)
+        self.assertTrue(queued.cancelled())
+        self.assertEqual(fn.ran, [0])
+
     def test_requests_without_a_client_all_run(self):
         e = estimates.Estimator(lambda p: p["n"])
         self.addCleanup(e.close)
@@ -274,7 +298,7 @@ class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.restore_config = isolate_config()
-        cls.service = Service()
+        cls.service = Service(warm=False)
         cls.port, cls.stop = serve(cls.service)
 
     @classmethod
@@ -403,7 +427,7 @@ class Mcp(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.restore_config = isolate_config()
-        cls.service = Service()
+        cls.service = Service(warm=False)
         cls.port, cls.stop = serve(cls.service)
 
     @classmethod

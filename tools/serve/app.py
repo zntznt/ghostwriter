@@ -19,10 +19,13 @@ from tools.serve.jobs import Jobs
 
 
 class Service:
-    def __init__(self):
+    def __init__(self, warm: bool = True):
         self.token = secrets.token_urlsafe(32)
         self.estimator = Estimator()
         self.jobs = Jobs()
+        if warm:  # low priority: a player's request never waits behind more than one item
+            for params in core.WARM:
+                self.estimator.submit(params, low=True)
         self.config = config  # the module: it keeps no state, so routes load() per request
 
     def close(self) -> None:

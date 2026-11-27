@@ -262,6 +262,11 @@ def step_json(s: production.Step) -> dict:
             "note": s.note, "tradeoff": s.tradeoff}
 
 
+WARM = [{"item": i, "rate": 1} for i in (
+    "automation-science-pack", "logistic-science-pack", "military-science-pack",
+    "chemical-science-pack", "production-science-pack", "utility-science-pack")]
+
+
 def estimate(params: dict) -> dict:
     """What production.solve plans for the settings (no fused cells), its power, and the
     rates at which each step grows (breakpoints); next is the nearest of those."""
