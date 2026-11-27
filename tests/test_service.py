@@ -384,6 +384,15 @@ class Builds(unittest.TestCase):
     def tearDownClass(cls):
         cls.jobs.close()
 
+    def test_a_suggested_row_builds_through_the_service(self):
+        from tests.test_tools import Observe, Suggest
+
+        g = Suggest.suggested(Observe.machines(1, "copper-cable", 8, 1.25, 45, machine="assembling-machine-3"))
+        b = g["suggestion"]["build"]
+        job = wait(self.jobs, self.jobs.build(b["generator"], b["params"]))
+        self.assertEqual(job["result"]["blueprint"], encode(core.gen(b["generator"], b["params"]).data))
+        self.assertIsNone(job["result"]["steps"])
+
     def test_build_key_fills_defaults_and_casts(self):
         a = core.build_key("factory", {"item": "electronic-circuit", "rate": "5", "oil": ""})
         self.assertEqual(a, core.build_key("factory", {"item": "electronic-circuit", "rate": 5, "oil": 0}))

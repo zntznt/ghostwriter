@@ -28,7 +28,8 @@ from validator.validate import validate as validate_blueprint
 ROOT = Path(__file__).resolve().parent.parent
 LIBRARY = ROOT / "library"
 # The generators the service builds.
-BUILDABLE = ("production", "factory")
+BUILDABLE = ("production", "factory", "assembly_row", "fluid_row", "fluid_block", "smelting_column", "recycler_row",
+             "crusher_row")
 # production.solve's settings an estimate takes.
 SETTINGS = ("item", "rate", "machine", "belt", "smelt", "furnace", "raw", "oil", "research", "modules", "beacons",
             "casting")

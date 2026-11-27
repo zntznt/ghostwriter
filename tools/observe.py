@@ -370,17 +370,26 @@ def _sized(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> di
             sides, n = 2, math.ceil(share / production._rated(kind, {**base, "sides": 2, count: 1}) - 1e-9)
         params = {**base, "sides": sides, count: n}
         made, machines = production._rated(kind, params), rows * sides * n
-    command = f"python -m tools.bp gen {kind} " + " ".join(f"{k}={v}" for k, v in params.items())
+    command = _command(kind, params)
+    build = {"generator": kind, "params": params}
     if rows > 1:
-        command = _book(kind, base, item, rate, r) or f"{rows} rows of: {command}"
-    return {"kind": "build", "generator": kind, "params": params, "rows": rows, "machines": machines,
+        if book := _book(kind, base, item, rate, r):
+            build = {"generator": "production", "params": book}
+            command = _command(**build)
+        else:
+            command = f"{rows} rows of: {command}"
+    return {"kind": "build", "generator": kind, "params": params, "build": build, "rows": rows, "machines": machines,
             "item": item, "target": rate, "rate": rows * made, "tiles": rows * production.row_area(kind, params),
             "watts": rows * production.plan_of(kind, params).watts(min(1.0, rate / (rows * made))), "command": command}
 
 
-def _book(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> str:
-    """The production book making `rate` of `item` from its ingredients, as `kind` rows of the
-    base's machine; "" where production can't pick that machine."""
+def _command(generator: str, params: dict) -> str:
+    return f"python -m tools.bp gen {generator} " + " ".join(f"{k}={v}" for k, v in params.items())
+
+
+def _book(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> dict | None:
+    """The params of the production book making `rate` of `item` from its ingredients, as `kind`
+    rows of the base's machine; None where production can't pick that machine."""
     machine = base.get("machine")
     if kind == "smelting_column":
         how = {"smelt": 1, "furnace": base["furnace"]}
@@ -389,10 +398,9 @@ def _book(kind: str, base: dict, item: str, rate: float, r: rates.Recipe) -> str
     elif kind == "fluid_row" and machine == "chemical-plant":  # production tries it first for a fluid row
         how = {}
     else:
-        return ""
-    params = {"item": item, "rate": f"{rate:.4g}", **how, "belt": base["belt"], "raw": ",".join([*r.ingredients, *r.fluids]),
-              **{k: base[k] for k in ("modules", "beacons", "research") if k in base}}
-    return "python -m tools.bp gen production " + " ".join(f"{k}={v}" for k, v in params.items())
+        return None
+    return {"item": item, "rate": f"{rate:.4g}", **how, "belt": base["belt"], "raw": ",".join([*r.ingredients, *r.fluids]),
+            **{k: base[k] for k in ("modules", "beacons", "research") if k in base}}
 
 
 def _suggestion_text(g: dict) -> str:

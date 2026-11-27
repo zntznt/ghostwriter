@@ -3972,6 +3972,16 @@ class Suggest(unittest.TestCase):
         self.assertIn("gen production item=iron-plate rate=100", s["command"])
         self.assertGreaterEqual(self.made(s["command"]), 100)
 
+    def test_a_suggestion_carries_what_its_command_builds(self):
+        s = self.suggested(Observe.machines(1, "copper-cable", 8, 1.25, 45, machine="assembling-machine-3"))["suggestion"]
+        self.assertEqual(s["build"], {"generator": "assembly_row", "params": s["params"]})
+        self.assertEqual(s["command"], "python -m tools.bp gen assembly_row " + " ".join(f"{k}={v}" for k, v in s["params"].items()))
+
+    def test_a_book_suggestion_carries_the_books_params(self):
+        s = self.suggested(Observe.machines(1, "iron-plate", 200, 2, 30, machine="electric-furnace", energy=3.2))["suggestion"]
+        self.assertEqual(s["build"]["generator"], "production")
+        self.assertEqual(s["command"], "python -m tools.bp gen production " + " ".join(f"{k}={v}" for k, v in s["build"]["params"].items()))
+
     def test_modules_and_beacons_carry_over_only_when_uniform(self):
         beacon = Observe.beacon()
         full = self.suggested(Observe.machines(1, "automation-science-pack", 4, 1.25 * 3.5, 15, energy=5,
