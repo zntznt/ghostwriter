@@ -3,8 +3,10 @@ import http.client
 import io
 import json
 import os
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -518,7 +520,66 @@ class Mcp(unittest.TestCase):
 
 
 
+# The service as `python -m tools.serve` runs it, saying when it closes.
+CLOSING = """
+import sys
+from tools.serve import __main__ as main
+
+class Service(main.Service):
+    def __init__(self):
+        super().__init__(warm=False)
+
+    def close(self):
+        super().close()
+        print("closed", flush=True)
+
+main.Service = Service
+main.main(["--port", sys.argv[1]])
+"""
+
+
 class Main(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(isolate_config())
+        for name in ("SIGTERM", "SIGHUP"):  # main() sets them for the whole process
+            if hasattr(signal, name):
+                self.addCleanup(signal.signal, getattr(signal, name), signal.getsignal(getattr(signal, name)))
+
+    def stopped_by(self, signum, **popen):
+        """What the service printed, and its exit code, once `signum` stopped it (or 5 s after, when it didn't)."""
+        port = _free_port(socket.SOCK_STREAM)
+        with subprocess.Popen([sys.executable, "-c", CLOSING, str(port)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, **popen) as proc:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        request(port, "GET", "/")
+                        break
+                    except OSError:
+                        self.assertLess(time.monotonic(), deadline, "the service did not start")
+                        time.sleep(0.05)
+                proc.send_signal(signum)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(5)
+                running = proc.poll() is None
+            finally:
+                proc.kill()
+            return proc.stdout.read(), None if running else proc.returncode
+
+    @unittest.skipIf(os.name == "nt", "Windows has no signal to ask a process to stop")
+    def test_a_stopping_signal_closes_the_service(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum):
+                out, code = self.stopped_by(signum)
+                self.assertIn("closed", out)
+                self.assertEqual(code, 128 + signum)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
+    def test_nohup_keeps_the_service_running(self):
+        out, code = self.stopped_by(signal.SIGHUP, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual((code, "closed" in out), (None, False))
+
     def test_a_stopped_service_is_closed(self):
         from tools.serve import __main__ as serve_main
 
