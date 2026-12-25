@@ -36,6 +36,15 @@ class Server:
 
     def __enter__(self) -> "Server":
         self.dir = Path(tempfile.mkdtemp(prefix="ghostwriter-validator-"))
+        self.proc = self.rcon = None
+        try:
+            self._start()
+        except BaseException:  # a stopped worker's SystemExit too: `with` doesn't call __exit__ for these
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def _start(self):
         _write_config(self.dir, self.exe)
         if self.save:
             shutil.copy(self.save, self.dir / "plain.zip")
@@ -69,30 +78,27 @@ class Server:
                 break
             except ServerError as e:
                 if "already in use" not in str(e) or attempt == PORT_ATTEMPTS - 1:
-                    self.__exit__(None, None, None)
                     raise
                 self.proc.wait()
-        try:
-            self.rcon = Rcon("127.0.0.1", rcon_port, PASSWORD)
-            self.version = self.command("/version" if self.save
-                                        else '/sc remote.call("ghostwriter", "version")').strip()
-        except Exception:
-            self.__exit__(None, None, None)
-            raise
-        return self
+        self.rcon = Rcon("127.0.0.1", rcon_port, PASSWORD)
+        self.version = self.command("/version" if self.save
+                                    else '/sc remote.call("ghostwriter", "version")').strip()
 
     def __exit__(self, *exc):
-        if getattr(self, "rcon", None):
+        if self.rcon:
             try:
                 self.rcon.command("/quit")
             except Exception:
                 pass
             self.rcon.close()
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
+        elif self.proc:
+            self.proc.kill()  # never got far enough to be asked to quit
+        if self.proc:
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def command(self, text: str) -> str:

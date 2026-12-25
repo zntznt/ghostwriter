@@ -886,6 +886,26 @@ class Builds(unittest.TestCase):
                 self.assertEqual(job["result"]["blueprint"], encode(core.gen("production", {"item": "iron-gear-wheel"}).data))
                 self.assertEqual(job["result"]["steps"][-1]["demand"], 5)
 
+    @unittest.skipIf(os.name == "nt", "the stand-in game is a shell script")
+    def test_cancel_while_the_game_starts_leaves_no_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, temp = Path(tmp, "factorio/bin/x64/factorio"), Path(tmp, "temp")
+            for d in (exe.parent, Path(tmp, "factorio/data"), temp):
+                d.mkdir(parents=True)
+            Path(tmp, "factorio/data/server-settings.example.json").write_text("{}")
+            exe.write_text("#!/bin/sh\nexec sleep 60\n")  # a game that never gets ready
+            exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"FACTORIO": str(exe), "TMPDIR": str(temp)}):
+                jobs = Jobs()  # a fresh worker spawned with that environment
+                self.addCleanup(jobs.close)
+                job_id = jobs.validate(entry="logistics/gated-requester.json")
+                deadline = time.monotonic() + 30
+                while not list(temp.glob("ghostwriter-validator-*/server.log")):
+                    self.assertLess(time.monotonic(), deadline, "the game never started")
+                    time.sleep(0.05)
+            jobs.cancel(job_id)
+            self.assertEqual(list(temp.glob("ghostwriter-validator-*")), [])
+
     def test_only_service_generators_build(self):
         for name in ("platform", "gated_requester", "../tools/bp"):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "build takes one of"):
