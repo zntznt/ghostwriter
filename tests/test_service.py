@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -595,6 +596,16 @@ class Memo(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no layout fits"):
                     production.plan_of("fluid_row", params)
         self.assertEqual(plan.call_count, 1)
+
+    def test_a_remembered_failure_does_not_grow(self):
+        def frames():
+            try:
+                production.plan_of("fluid_row", {"recipe": "processing-unit", "machine": "assembling-machine-3"})
+            except ValueError as e:
+                return len(list(traceback.walk_tb(e.__traceback__)))
+
+        frames()  # planned here; from now on it comes from the memo
+        self.assertEqual([frames() for _ in range(5)], [frames()] * 5)
 
     def test_the_key_follows_the_data_files(self):
         with tempfile.TemporaryDirectory() as tmp:
