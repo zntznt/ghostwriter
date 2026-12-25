@@ -7,7 +7,9 @@ import io
 import json
 import math
 import socket
+import struct
 import tempfile
+import threading
 import unittest
 import warnings
 from collections import Counter
@@ -25,7 +27,6 @@ from tools.codec import CodecError, decode, encode, root_key
 from tools.factorio import data_dir
 from tools.library import entries, is_entry, load_book, plan_path, save
 from tools.settings import game_settings, known, registry
-from validator.rcon import RconError
 from validator.server import _free_port
 from validator.tests_file import library_tests
 
@@ -4076,14 +4077,14 @@ class FakeRcon:
     """An Rcon that answers each command with reply(text), and keeps what was sent."""
 
     def __init__(self, host, port, password, reply):
-        self.host, self.port, self.reply, self.sent = host, port, reply, []
+        self.host, self.port, self.reply, self.sent, self.closed = host, port, reply, [], False
 
     def command(self, text: str) -> str:
         self.sent.append(text)
         return self.reply(text)
 
     def close(self):
-        pass
+        self.closed = True
 
     @staticmethod
     def game(machines, statuses):
@@ -4183,14 +4184,54 @@ class ObserveReplies(unittest.TestCase):
         with self.assertRaisesRegex(observe.ObserveError, "--rcon-port"):
             observe.observe_target("127.0.0.1", _free_port(socket.SOCK_STREAM), "pw", seconds=1)
 
+    def test_nothing_more_is_sent_after_an_unexpected_reply(self):
+        from tools import observe
+
+        rcon = FakeRcon("h", 1, "p", lambda t: "Unknown command")
+        with self.assertRaises(observe.NotRun):
+            observe.observe(rcon, 1)
+        self.assertEqual(len(rcon.sent), 1)
+
+    def test_the_connection_is_closed_whatever_the_game_answers(self):
+        from tools import observe
+
+        game = FakeRcon.game(Observe.machines(1, "electronic-circuit", 4, 0.75, 1), lambda m, t: "working")
+        for reply, ends in ((game, contextlib.nullcontext()),
+                            (lambda t: "Unknown command", self.assertRaises(observe.ObserveError))):
+            rcon = FakeRcon("127.0.0.1", 27015, "pw", reply)
+            with mock.patch.object(observe, "Rcon", lambda *a: rcon), ends:
+                observe.observe_target("127.0.0.1", 27015, "pw", seconds=1)
+            self.assertTrue(rcon.closed)
+
+    def answering(self, reply: bytes) -> int:
+        """The port of a server that answers its one client's first bytes with `reply`, then hangs up."""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(4096)
+                peer.sendall(reply)
+        threading.Thread(target=serve, daemon=True).start()
+        return server.getsockname()[1]
+
     def test_a_wrong_password_says_so(self):
         from tools import observe
 
-        def refuse(*a):
-            raise RconError("RCON authentication failed")
-        with mock.patch.object(observe, "Rcon", refuse), \
-                self.assertRaisesRegex(observe.ObserveError, "refused the RCON password"):
-            observe.observe_target("127.0.0.1", 27015, "pw")
+        port = self.answering(struct.pack("<iii", 10, -1, 2) + b"\0\0")  # RCON's refusal: id -1
+        with self.assertRaisesRegex(observe.ObserveError, "refused the RCON password"):
+            observe.observe_target("127.0.0.1", port, "pw")
+
+    def test_a_target_that_cannot_be_reached_is_named(self):
+        from tools import observe
+
+        port = self.answering(b"")
+        with self.assertRaisesRegex(observe.ObserveError, f"127.0.0.1:{port}.*closed"):
+            observe.observe_target("127.0.0.1", port, "pw")
+        with mock.patch.object(socket, "create_connection", side_effect=TimeoutError("timed out")), \
+                self.assertRaisesRegex(observe.ObserveError, "far.example:27015.*timed out"):
+            observe.observe_target("far.example", 27015, "pw")
 
     def test_the_cli_tells_the_player_what_to_do(self):
         from tools import observe

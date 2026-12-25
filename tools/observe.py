@@ -53,8 +53,9 @@ from tools import rates
 from validator.rcon import Rcon, RconError
 
 TARGETS = ("actual", "rated")  # the output a suggestion makes: a group's own now, or what it is rated for
-NOT_LISTENING = ("Nothing is listening for RCON at {target}. RCON only works on a dedicated server: run factorio "
+NOT_LISTENING = ("Nothing is listening for RCON at {target}. Run a dedicated server with it on: factorio "
                  "--start-server <your save> --rcon-port {port} --rcon-password <your password>, and join it from the game.")
+UNREACHABLE = "Couldn't connect to RCON at {target}: {reason}. Check the host and port."
 WRONG_PASSWORD = ("The game at {target} refused the RCON password. Use the same password as its --rcon-password "
                   "launch option (set GHOSTWRITER_RCON_PASSWORD, or the service's password).")
 UNEXPECTED = ("The game at {target} answered with something ghostwriter doesn't expect, so it sent nothing more. "
@@ -182,10 +183,10 @@ def observe_target(host: str, port: int, password: str, seconds: float = 30, are
         rcon = Rcon(host, port, password)
     except ConnectionRefusedError:
         raise ObserveError(NOT_LISTENING.format(target=where, port=port)) from None
-    except RconError as e:
-        if str(e) != "RCON authentication failed":
-            raise
-        raise ObserveError(WRONG_PASSWORD.format(target=where)) from None
+    except (OSError, RconError) as e:
+        if str(e) == "RCON authentication failed":
+            raise ObserveError(WRONG_PASSWORD.format(target=where)) from None
+        raise ObserveError(UNREACHABLE.format(target=where, reason=e)) from None
     try:
         if opened:
             opened(rcon)

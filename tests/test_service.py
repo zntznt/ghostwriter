@@ -434,6 +434,19 @@ class Http(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertIn("rate", body["error"])
 
+    def test_observe_watches_the_configured_target_with_the_callers_settings(self):
+        from tools import observe
+
+        config.save({"host": "10.0.0.2", "port": 27016, "password": "pw"})
+        self.addCleanup(lambda: config.save(dict(config.DEFAULT)))
+        with mock.patch.object(observe, "observe_target", return_value={"state": "done", "groups": []}) as watch:
+            status, body = request(self.port, "POST", "/api/observe", {"seconds": 7, "suggest": 3, "target": "rated"},
+                                   headers={"X-Ghostwriter-Token": self.service.token})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(wait(self.service.jobs, body["job"], timeout=10)["state"], "done")
+        self.assertEqual(watch.call_args.args, ("10.0.0.2", 27016, "pw"))
+        self.assertLessEqual({"seconds": 7, "suggest": 3, "target": "rated"}.items(), watch.call_args.kwargs.items())
+
     def test_observe_without_a_password_says_how_to_set_one(self):
         config.save(dict(config.DEFAULT))
         status, body = request(self.port, "POST", "/api/observe", {}, headers={"X-Ghostwriter-Token": self.service.token})
