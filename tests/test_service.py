@@ -429,6 +429,11 @@ class Http(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("host", body["error"])
 
+    def test_a_rate_too_large_to_plan_is_a_400(self):
+        status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 1e308}})
+        self.assertEqual(status, 400, body)
+        self.assertIn("rate", body["error"])
+
     def test_observe_without_a_password_says_how_to_set_one(self):
         config.save(dict(config.DEFAULT))
         status, body = request(self.port, "POST", "/api/observe", {}, headers={"X-Ghostwriter-Token": self.service.token})
@@ -872,6 +877,14 @@ class Builds(unittest.TestCase):
         self.assertIn("out of processes", job["error"])
         job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
         self.assertEqual(job["state"], "done", job)
+
+    def test_settings_left_out_or_empty_are_the_generators_defaults(self):
+        for params in ({"item": "iron-gear-wheel"}, {"item": "iron-gear-wheel", "rate": "", "belt": ""}):
+            with self.subTest(params):
+                job = wait(self.jobs, self.jobs.build("production", params))
+                self.assertEqual(job["state"], "done", job)
+                self.assertEqual(job["result"]["blueprint"], encode(core.gen("production", {"item": "iron-gear-wheel"}).data))
+                self.assertEqual(job["result"]["steps"][-1]["demand"], 5)
 
     def test_only_service_generators_build(self):
         for name in ("platform", "gated_requester", "../tools/bp"):

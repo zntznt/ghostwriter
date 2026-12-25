@@ -51,11 +51,14 @@ def check_names(params: dict) -> None:
 
 @contextlib.contextmanager
 def refused():
-    """A KeyError or TypeError from settings a solve or generator can't take becomes a ValueError with its text."""
+    """A KeyError, TypeError or OverflowError from settings a solve or generator can't take becomes a ValueError
+    saying so."""
     try:
         yield
     except (KeyError, TypeError) as e:
         raise ValueError(f"a setting has the wrong name or type: {type(e).__name__}: {e}") from None
+    except OverflowError:
+        raise ValueError("the rate is too large to plan") from None
 
 
 def cast(value):
@@ -233,7 +236,7 @@ def built_steps(name: str, params: dict) -> list | None:
 
         return factory.kept_steps(**params)
     if name == "production":
-        return production.solve(**params)[0]
+        return production.solve(**dict(build_key(name, params)[1:]))[0]  # solve has no default item or rate
     return None
 
 
@@ -249,8 +252,8 @@ def _game() -> Path | None:
 def run_build(name: str, params: dict, validate: bool, phase: Callable[[str], None]) -> dict:
     """Build (and with validate and a game, validate) as the service's worker does: the
     generator's stderr becomes summary. Keys starting with _ stay in the service."""
-    build_key(name, params)  # refuses what isn't buildable
-    params = {k: cast(v) for k, v in params.items()}
+    settings = dict(build_key(name, params)[1:])  # refuses what isn't buildable
+    params = {k: settings[k] for k in params}
     check_names(params)
     phase("building")
     err = io.StringIO()
@@ -325,7 +328,8 @@ def estimate(params: dict) -> dict:
 
 @functools.cache
 def items() -> tuple[str, ...]:
-    """Every item and fluid production.solve can plan, sorted."""
+    """Every item and fluid with a recipe and a machine production.solve plans with, sorted. A few
+    (a rocket silo) have too many ingredients for any row: solve says so."""
     def plannable(name):
         try:
             return production._how(name, production.MACHINES, 1, "steel-furnace", set(), oil=1) is not None

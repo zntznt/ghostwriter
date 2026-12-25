@@ -194,7 +194,7 @@ def make_app(service: Service, port: int):
 
     @mcp.tool()
     async def items() -> list[str]:
-        """The item names a plan can be made for."""
+        """The item names to plan for. A few (e.g. rocket-silo) fit no row; `estimate` says so."""
         return list(await anyio.to_thread.run_sync(core.items))
 
     @mcp.tool()
