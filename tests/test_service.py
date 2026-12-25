@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import multiprocessing.process
 import os
 import signal
 import socket
@@ -861,6 +862,16 @@ class Builds(unittest.TestCase):
         self.assertEqual(wait(self.jobs, job_id, timeout=10)["state"], "cancelled")
         # the next build starts a fresh worker and finishes
         self.assertEqual(wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 2}))["state"], "done")
+
+    def test_a_worker_that_cannot_start_fails_its_job_only(self):
+        jobs = Jobs()
+        self.addCleanup(jobs.close)
+        with mock.patch.object(multiprocessing.process.BaseProcess, "start", side_effect=OSError("out of processes")):
+            job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}), timeout=10)
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("out of processes", job["error"])
+        job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
+        self.assertEqual(job["state"], "done", job)
 
     def test_only_service_generators_build(self):
         for name in ("platform", "gated_requester", "../tools/bp"):

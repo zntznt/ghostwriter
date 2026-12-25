@@ -83,10 +83,16 @@ class BuildWorker:
 
     def _start(self):
         self._stop()
-        self._conn, child = self._ctx.Pipe()
-        self._proc = self._ctx.Process(target=_serve, args=(child,), daemon=True, name="ghostwriter-build")
-        self._proc.start()
-        child.close()  # so the parent's recv sees EOF when the child dies
+        conn, child = self._ctx.Pipe()
+        proc = self._ctx.Process(target=_serve, args=(child,), daemon=True, name="ghostwriter-build")
+        try:
+            proc.start()
+        except OSError as e:  # out of processes or memory: the next call tries again
+            conn.close()
+            raise JobFailed(f"the build worker couldn't start: {e}") from None
+        finally:
+            child.close()  # so the parent's recv sees EOF when the child dies
+        self._proc, self._conn = proc, conn
 
     def _stop(self):
         if self._proc is not None:
