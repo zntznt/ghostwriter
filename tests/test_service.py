@@ -614,6 +614,16 @@ class Config(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "env"}):
             self.assertEqual(config.password(config.load()), "env")
 
+    def test_the_environments_password_stays_with_its_target(self):
+        config.set_target("127.0.0.1", 27016)
+        with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "env"}):
+            for change in (lambda: config.set_target("10.0.0.2", 27016), lambda: config.set_target("127.0.0.1", 27017),
+                           lambda: config.set_password("other")):  # it would be stored, and never used
+                with self.assertRaisesRegex(ValueError, "GHOSTWRITER_RCON_PASSWORD"):
+                    change()
+            self.assertEqual(config.set_target("127.0.0.1", 27016)["port"], 27016)  # the same target: no change
+        self.assertEqual(config.load(), {"host": "127.0.0.1", "port": 27016})
+
     def test_public_never_holds_the_password(self):
         config.set_password("s3cret")
         self.assertNotIn("s3cret", json.dumps(config.public(config.load())))
