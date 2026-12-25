@@ -759,6 +759,19 @@ class Observing(unittest.TestCase):
             with self.subTest(kw), self.assertRaises(ValueError):
                 self.jobs.observe("127.0.0.1", 27015, "pw", **kw)
 
+    def test_settings_no_suggestion_can_take_are_refused_before_a_job(self):
+        made = self.game(lambda t: self.fail("sent to the game"))
+        for kw, why in (({"target": "127.0.0.1"}, "actual or rated"), ({"belt": "turbo"}, "isn't a belt"),
+                        ({"belt": "iron-plate"}, "isn't a belt"), ({"research": "junk"}, "name=level")):
+            with self.subTest(kw), self.assertRaisesRegex(ValueError, why):
+                self.jobs.observe("127.0.0.1", 27015, "pw", suggest=1, **kw)
+        self.assertEqual(made, [])
+
+    def test_research_none_suggests_for_no_research(self):
+        self.game(test_tools.FakeRcon.game(test_tools.Observe.machines(1, "electronic-circuit", 4, 0.75, 1), lambda m, t: "item_ingredient_shortage"))
+        job = wait(self.jobs, self.jobs.observe("127.0.0.1", 27015, "pw", seconds=1, suggest=1, research="none"))
+        self.assertIn("build", job["result"]["groups"][0]["suggestion"])
+
     def test_cancel_stops_an_observe(self):
         made = self.game(lambda t: "0" if t.endswith("rcon.print(game.tick)")  # never ticks
                          else '{"tick": 0, "machines": [], "statuses": {}}')
