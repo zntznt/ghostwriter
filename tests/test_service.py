@@ -85,6 +85,24 @@ class Core(unittest.TestCase):
         self.assertEqual(core.gen("production", {"item": "iron-gear-wheel", "rate": "1", "oil": ""}).data,
                          core.gen("production", {"item": "iron-gear-wheel", "rate": 1}).data)
 
+@contextlib.contextmanager
+def time_limit(seconds):
+    """Fail a test still running after this long, where it is: a loop that never ends would hold CI for hours."""
+    if not hasattr(signal, "SIGALRM"):  # Windows
+        yield
+        return
+
+    def stop(*_):
+        raise AssertionError(f"still running after {seconds} s")
+    before = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
 class Estimate(unittest.TestCase):
     def test_an_estimate_is_the_plain_solve(self):
         e = core.estimate({"item": "electronic-circuit", "rate": "5"})
@@ -114,6 +132,7 @@ class Estimate(unittest.TestCase):
             with self.subTest(item):
                 self.assertGreater(production.solve(item, production.MIN_RATE, oil=oil)[1].get("crude-oil", 0), 0)
 
+    @time_limit(60)  # takes a few seconds
     def test_a_factory_at_the_floor_gives_every_input_a_belt(self):
         """Calcite takes under 1e-9 of a belt here: planned no belt, it was packed forever."""
         p = factory.rows_and_lines(item="thruster-fuel", rate=production.MIN_RATE, casting="ore",
@@ -121,6 +140,7 @@ class Estimate(unittest.TestCase):
         self.assertIn("calcite", p["lines"])
         self.assertGreater(compact.lower_bound(p)["rows"], 0)  # it packs them again, two items to a line
 
+    @time_limit(60)  # takes a few seconds
     def test_a_factory_at_the_floor_builds(self):
         with contextlib.redirect_stderr(io.StringIO()):  # which layout it took
             bp = factory.build(item="thruster-fuel", rate=production.MIN_RATE, casting="ore", budget=30,
