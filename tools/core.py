@@ -105,6 +105,8 @@ def gen(name: str, params: dict, chain: bool = False, phase: Callable[[str], Non
     book's chain test), calling phase("tests") between. A ValueError from the generator propagates."""
     module = importlib.import_module(f"generators.{name}")
     params = {k: cast(v) for k, v in params.items()}
+    if name in production.GENERATORS:
+        production.limited_row(name, params)
     with warnings.catch_warnings():
         # check() below re-detects these from the output and reports them once.
         warnings.simplefilter("ignore")

@@ -50,7 +50,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
-MAX_MACHINES = None  # the most machines a production or factory build may plan; None: any number
+MAX_MACHINES = None  # the most machines a build of rows may ask for; None: any number
 MIN_RATE = 0.001  # near 1e-5 a chain's least steps round away: 0 rows in _size, no refinery in _oil
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
@@ -616,8 +616,16 @@ def limited(steps: list[Step]) -> list[Step]:
     """solve()'s steps, refused if they take more than MAX_MACHINES: ask before the first of their rows is built."""
     if MAX_MACHINES is not None and (n := sum(map(machines, steps))) > MAX_MACHINES:
         raise TooLarge(f"this takes {n} machines, over the limit of {MAX_MACHINES}: "
-                       "lower the rate or split the build")
+                       "build less at once")
     return steps
+
+
+def limited_row(generator: str, params: dict) -> None:
+    """limited() for the machines one row is asked for with: before its generator runs, since planning a row can lay
+    it out. Without a number nothing is checked: the row has its generator's own size."""
+    count = params.get("machines") or params.get("furnaces") or params.get("consumers")
+    if isinstance(count, (int, float)):  # anything else, and wrong sides, the generator refuses
+        limited([Step("", 0, generator, {"machines": count, "sides": 1 if params.get("sides") == 1 else 2}, 1, 0)])
 
 
 def parts(item="electronic-circuit", rate=5, machine="assembling-machine-2", belt="transport-belt", smelt=0,

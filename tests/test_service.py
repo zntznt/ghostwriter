@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import http.client
 import io
 import json
@@ -164,6 +165,30 @@ class Estimate(unittest.TestCase):
                 self.assertTrue(production.parts(**gears))
             with mock.patch.object(production, "MAX_MACHINES", 1):  # an estimate builds nothing either
                 self.assertEqual(core.estimate(gears)["range"]["max"], None)
+
+    def test_a_row_asked_for_over_the_limit_is_refused_before_it_is_built(self):
+        four = {"smelting_column": {"furnaces": "2"}, "fluid_block": {"machines": "4"}, "cell": {"consumers": "2"}}
+        service = functools.partial(core.run_build, validate=False, phase=lambda _: None)
+        for name, module in production.GENERATORS.items():
+            params = four.get(name, {"machines": "2"})  # a side, of two
+            with mock.patch.object(module, "build", autospec=True, side_effect=AssertionError("built a row")):
+                for way in (core.gen, *([service] if name in core.BUILDABLE else [])):
+                    with self.subTest(name, way=way):
+                        with mock.patch.object(production, "MAX_MACHINES", 3):
+                            with self.assertRaisesRegex(ValueError, "takes 4 machines.* 3"):
+                                way(name, params)
+                        # At the limit, or without a number of machines, it goes on to be built.
+                        for limit, asked in ((4, params), (1, {})):
+                            with mock.patch.object(production, "MAX_MACHINES", limit):
+                                with self.assertRaisesRegex(AssertionError, "built a row"):
+                                    way(name, asked)
+
+    def test_the_limit_leaves_wrong_settings_to_the_generator(self):
+        with mock.patch.object(production, "MAX_MACHINES", 3), self.assertRaisesRegex(ValueError, "sides is 1 or 2"):
+            core.gen("assembly_row", {"machines": 1, "sides": "x"})
+        for count in ("x", "", None, float("nan")):
+            with self.subTest(count), mock.patch.object(production, "MAX_MACHINES", 3):
+                production.limited_row("assembly_row", {"machines": count})
 
     def test_a_factorys_plan_without_research_may_be_over_the_limit(self):
         """It is only an alternative: the plan asked for is laid out without it."""
