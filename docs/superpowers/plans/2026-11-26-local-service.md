@@ -240,7 +240,7 @@ git commit -m "refactor(bp): move gen and validate into tools/core for the servi
 
 **Interfaces:**
 - Produces: `Step.full: float | None = None`, the rate of one full row (`_rated(kind, {**base, "sides": 2})`, which `_size` already computes as `full`). `None` for `fluid_block` and oil steps.
-- Produces: `production.MIN_RATE = 0.01`. `solve` raises `ValueError(f"rate is at least {MIN_RATE:g}/s, not {rate!r}")` when `float(rate) < MIN_RATE`. (Below about 1e-9 times a row's rate, `_size`'s `ceil(... - 1e-9)` gives 0 rows, which is today's `ZeroDivisionError`.)
+- Produces: `production.MIN_RATE = 1e-5`. `solve` raises `ValueError(f"rate is at least {MIN_RATE:g}/s, not {rate!r}")` when `float(rate) < MIN_RATE`. (Below about 1e-9 times a row's rate, `_size`'s `ceil(... - 1e-9)` gives 0 rows, which is today's `ZeroDivisionError`.)
 - Produces: `production.machines(s: Step) -> int`. For `fluid_block` it is `rows * machines`; otherwise `rows * sides * (machines | furnaces | consumers)`. `# shortcut: a cell counts its consumers only; count producers when the UI shows cell steps.`
 - Produces: `production.breakpoints(steps: list[Step], rate: float) -> list[dict]`. Each entry is `{"item", "machines_at": float | None, "rows_at": float | None}`, computed as follows:
   ```

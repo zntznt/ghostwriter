@@ -98,6 +98,10 @@ class Estimate(unittest.TestCase):
                 core.estimate({"item": "electronic-circuit", "rate": rate})
         production.solve("electronic-circuit", production.MIN_RATE)  # the floor itself plans
 
+    def test_a_slow_rate_plans_one_row_a_step(self):
+        steps, _ = production.solve("electric-furnace", 0.005)  # one every 200 s
+        self.assertEqual({s.rows for s in steps}, {1})
+
     def test_unknown_settings_are_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown setting speed"):
             core.estimate({"item": "electronic-circuit", "rate": 1, "speed": 2})
