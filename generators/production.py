@@ -494,7 +494,7 @@ def _memo(key, make):
         except ValueError as e:
             _MEMO[key] = e
     if isinstance(_MEMO[key], ValueError):
-        raise _MEMO[key]
+        raise _MEMO[key].with_traceback(None)  # else each raise adds its frames to the kept one, for good
     return _MEMO[key]
 
 

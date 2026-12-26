@@ -148,7 +148,9 @@ This project adds the long-running process that the UI and the AI talk to.
     pick the host could collect it (for example a prompt-injected AI). The HTTP and MCP
     `observe` take no host, port or password; they use the configured target. Changing
     the target or password goes through a route that needs the UI token, and changing the
-    target clears the stored password. The CLI keeps `--host`, `--port` and `--password`.
+    target clears the stored password. While `$GHOSTWRITER_RCON_PASSWORD` is set, neither
+    can be changed: the service can't clear it, and it wins over a stored one. The CLI keeps `--host`,
+    `--port` and `--password`.
 - **Localhost only:** bind to 127.0.0.1 by default, and don't add a way to bind elsewhere in
   this project.
 - **HTTP safety.** Localhost is not private from the browser: any web page the player has

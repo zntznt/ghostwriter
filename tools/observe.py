@@ -52,6 +52,7 @@ from generators import crusher_row, production, recycler_row
 from tools import rates
 from validator.rcon import Rcon, RconError
 
+TARGETS = ("actual", "rated")  # the output a suggestion makes: a group's own now, or what it is rated for
 NOT_LISTENING = ("Nothing is listening for RCON at {target}. RCON only works on a dedicated server: run factorio "
                  "--start-server <your save> --rcon-port {port} --rcon-password <your password>, and join it from the game.")
 WRONG_PASSWORD = ("The game at {target} refused the RCON password. Use the same password as its --rcon-password "
@@ -347,6 +348,23 @@ def problem(g: dict) -> bool:
     return bool(g["mismatch"]) or (g["diagnosis"] not in ("at rate", DEMAND_LIMITED) and g["lost"] > 1e-9)
 
 
+def suggest_research(target: str, belt: str, research: str) -> str:
+    """The research as observe_target takes it ("none" is ""); ValueError for a target, belt or research
+    suggestions can't be made for, so a caller hears it before the game is watched."""
+    if target not in TARGETS:
+        raise ValueError(f"target is {' or '.join(TARGETS)}, not {target!r}")
+    if entities.raw.get(belt, {}).get("type") != "transport-belt":
+        raise ValueError(f"belt: {belt} isn't a belt")
+    if research == "none":
+        return ""
+    if research != "auto":
+        try:
+            rates.research_levels(research)
+        except ValueError:
+            raise ValueError("research takes name=level,... or auto or none") from None
+    return research
+
+
 def suggest(groups: list[dict], target: str = "actual", belt: str = "turbo-transport-belt", research: str = "",
             top: int = 10) -> list[dict]:
     """The groups, each of the `top` problems a layout can fix that make something to aim for
@@ -517,7 +535,7 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="list every group, not only the problems")
     ap.add_argument("--suggest", type=int, nargs="?", const=10, default=0, metavar="N",
                     help="what ghostwriter would build instead, for the top N problems (default 10)")
-    ap.add_argument("--target", choices=("actual", "rated"), default="actual",
+    ap.add_argument("--target", choices=TARGETS, default="actual",
                     help="what a suggestion makes: the group's actual output (default), or its rated output")
     ap.add_argument("--belt", default="turbo-transport-belt", help="the belt suggestions use")
     ap.add_argument("--research", default="auto", help="inserter research suggestions are sized for, e.g. "
@@ -525,15 +543,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if not args.password:
         ap.error("set GHOSTWRITER_RCON_PASSWORD (or --password)")
-    if entities.raw.get(args.belt, {}).get("type") != "transport-belt":
-        ap.error(f"--belt: {args.belt} isn't a belt")
-    if args.research == "none":
-        args.research = ""
     try:
-        if args.research != "auto":
-            rates.research_levels(args.research)
-    except ValueError:
-        ap.error("--research takes name=level,...")
+        args.research = suggest_research(args.target, args.belt, args.research)
+    except ValueError as e:
+        ap.error(str(e))
     area = None
     if args.area:
         try:

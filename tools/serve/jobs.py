@@ -56,6 +56,7 @@ class Jobs:
             raise ValueError("suggest is a whole number from 0")
         if not all(isinstance(v, str) for v in (target, belt, research)):
             raise ValueError("target, belt and research are text")
+        research = observe.suggest_research(target, belt, research)
         if area is not None and not (isinstance(area, list) and len(area) == 4 and all(map(number, area))):
             raise ValueError("area is [x1, y1, x2, y2]")
         id = self._add("observe", None, None, state="running")
