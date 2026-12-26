@@ -149,6 +149,22 @@ class Estimate(unittest.TestCase):
                                belt="turbo-transport-belt", modules="productivity-module-3")
         self.assertIn("foundry", {e["name"] for e in bp.to_dict()["blueprint"]["entities"]})
 
+    def test_a_plan_over_the_limit_is_refused_before_a_row_is_built(self):
+        gears = {"item": "iron-gear-wheel", "rate": 5}
+        planned = sum(map(production.machines, production.solve(**gears)[0]))
+        ways = {"parts": production.parts, "build": production.build, "chain test": production.chain_tests,
+                "factory": factory.rows_and_lines,
+                "service": lambda **params: core.run_build("production", params, False, lambda _: None)}
+        with mock.patch.object(assembly_row, "build", side_effect=AssertionError("built a row")):
+            for name, way in ways.items():
+                with self.subTest(name), mock.patch.object(production, "MAX_MACHINES", planned - 1):
+                    with self.assertRaisesRegex(ValueError, f"takes {planned} machines.*{planned - 1}"):
+                        way(**gears)
+            with mock.patch.object(production, "MAX_MACHINES", planned):  # at the limit; parts builds nothing
+                self.assertTrue(production.parts(**gears))
+            with mock.patch.object(production, "MAX_MACHINES", 1):  # an estimate builds nothing either
+                self.assertEqual(core.estimate(gears)["range"]["max"], None)
+
     def test_unknown_settings_are_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown setting speed"):
             core.estimate({"item": "electronic-circuit", "rate": 1, "speed": 2})

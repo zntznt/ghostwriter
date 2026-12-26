@@ -150,6 +150,7 @@ def rows_and_lines(item="electronic-circuit", rate=5, machine="assembling-machin
         raise ValueError(f"belt is one of {list(KITS)}")
     steps, inputs = production.solve(item, rate, machine, belt, smelt, furnace, raw, oil, research, modules,
                                      beacons, casting)
+    production.limited(steps)  # before fuse: a cell counts only its consumers
     if cells:
         steps = production.fuse(steps, item, belt, shared=cells == 2)
     rows = [_row(s) for s in steps for _ in range(s.rows)]
