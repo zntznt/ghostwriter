@@ -231,7 +231,9 @@ def make_app(service: Service, port: int):
     async def observe(seconds: float = 30, suggest: int = 10, target: str = "actual",
                       belt: str = "turbo-transport-belt", research: str = "auto") -> dict[str, Any]:
         """Watch the player's configured game for `seconds` of game time and report each group of machines,
-        with a build suggestion for the top `suggest` problems. Returns {"job": id}; poll it with `job`.
+        with a build suggestion for the top `suggest` problems: what makes the group's `target` output ("actual" or
+        "rated"), on `belt`, for inserter `research` ("auto": the game's, "none", or "inserter-capacity-bonus=7").
+        Returns {"job": id}; poll it with `job`.
         Observing sends Lua console commands, which turns this save's achievements off for good (a Factorio rule)."""
         return await tool_call(observe_configured, dict(seconds=seconds, suggest=suggest, target=target,
                                                         belt=belt, research=research))

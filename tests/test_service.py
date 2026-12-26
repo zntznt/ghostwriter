@@ -3,11 +3,14 @@ import http.client
 import io
 import json
 import os
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -517,7 +520,66 @@ class Mcp(unittest.TestCase):
 
 
 
+# The service as `python -m tools.serve` runs it, saying when it closes.
+CLOSING = """
+import sys
+from tools.serve import __main__ as main
+
+class Service(main.Service):
+    def __init__(self):
+        super().__init__(warm=False)
+
+    def close(self):
+        super().close()
+        print("closed", flush=True)
+
+main.Service = Service
+main.main(["--port", sys.argv[1]])
+"""
+
+
 class Main(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(isolate_config())
+        for name in ("SIGTERM", "SIGHUP"):  # main() sets them for the whole process
+            if hasattr(signal, name):
+                self.addCleanup(signal.signal, getattr(signal, name), signal.getsignal(getattr(signal, name)))
+
+    def stopped_by(self, signum, **popen):
+        """What the service printed, and its exit code, once `signum` stopped it (or 5 s after, when it didn't)."""
+        port = _free_port(socket.SOCK_STREAM)
+        with subprocess.Popen([sys.executable, "-c", CLOSING, str(port)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, **popen) as proc:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        request(port, "GET", "/")
+                        break
+                    except OSError:
+                        self.assertLess(time.monotonic(), deadline, "the service did not start")
+                        time.sleep(0.05)
+                proc.send_signal(signum)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(5)
+                running = proc.poll() is None
+            finally:
+                proc.kill()
+            return proc.stdout.read(), None if running else proc.returncode
+
+    @unittest.skipIf(os.name == "nt", "Windows has no signal to ask a process to stop")
+    def test_a_stopping_signal_closes_the_service(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum):
+                out, code = self.stopped_by(signum)
+                self.assertIn("closed", out)
+                self.assertEqual(code, 128 + signum)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
+    def test_nohup_keeps_the_service_running(self):
+        out, code = self.stopped_by(signal.SIGHUP, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual((code, "closed" in out), (None, False))
+
     def test_a_stopped_service_is_closed(self):
         from tools.serve import __main__ as serve_main
 
@@ -551,6 +613,16 @@ class Config(unittest.TestCase):
         config.set_password("stored")
         with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "env"}):
             self.assertEqual(config.password(config.load()), "env")
+
+    def test_the_environments_password_stays_with_its_target(self):
+        config.set_target("127.0.0.1", 27016)
+        with mock.patch.dict(os.environ, {"GHOSTWRITER_RCON_PASSWORD": "env"}):
+            for change in (lambda: config.set_target("10.0.0.2", 27016), lambda: config.set_target("127.0.0.1", 27017),
+                           lambda: config.set_password("other")):  # it would be stored, and never used
+                with self.assertRaisesRegex(ValueError, "GHOSTWRITER_RCON_PASSWORD"):
+                    change()
+            self.assertEqual(config.set_target("127.0.0.1", 27016)["port"], 27016)  # the same target: no change
+        self.assertEqual(config.load(), {"host": "127.0.0.1", "port": 27016})
 
     def test_public_never_holds_the_password(self):
         config.set_password("s3cret")
@@ -595,6 +667,16 @@ class Memo(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no layout fits"):
                     production.plan_of("fluid_row", params)
         self.assertEqual(plan.call_count, 1)
+
+    def test_a_remembered_failure_does_not_grow(self):
+        def frames():
+            try:
+                production.plan_of("fluid_row", {"recipe": "processing-unit", "machine": "assembling-machine-3"})
+            except ValueError as e:
+                return len(list(traceback.walk_tb(e.__traceback__)))
+
+        frames()  # planned here; from now on it comes from the memo
+        self.assertEqual([frames() for _ in range(5)], [frames()] * 5)
 
     def test_the_key_follows_the_data_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -676,6 +758,19 @@ class Observing(unittest.TestCase):
         for kw in ({"seconds": 0}, {"seconds": "5"}, {"suggest": -1}, {"suggest": True}, {"target": 5}, {"area": [1, 2]}):
             with self.subTest(kw), self.assertRaises(ValueError):
                 self.jobs.observe("127.0.0.1", 27015, "pw", **kw)
+
+    def test_settings_no_suggestion_can_take_are_refused_before_a_job(self):
+        made = self.game(lambda t: self.fail("sent to the game"))
+        for kw, why in (({"target": "127.0.0.1"}, "actual or rated"), ({"belt": "turbo"}, "isn't a belt"),
+                        ({"belt": "iron-plate"}, "isn't a belt"), ({"research": "junk"}, "name=level")):
+            with self.subTest(kw), self.assertRaisesRegex(ValueError, why):
+                self.jobs.observe("127.0.0.1", 27015, "pw", suggest=1, **kw)
+        self.assertEqual(made, [])
+
+    def test_research_none_suggests_for_no_research(self):
+        self.game(test_tools.FakeRcon.game(test_tools.Observe.machines(1, "electronic-circuit", 4, 0.75, 1), lambda m, t: "item_ingredient_shortage"))
+        job = wait(self.jobs, self.jobs.observe("127.0.0.1", 27015, "pw", seconds=1, suggest=1, research="none"))
+        self.assertIn("build", job["result"]["groups"][0]["suggestion"])
 
     def test_cancel_stops_an_observe(self):
         made = self.game(lambda t: "0" if t.endswith("rcon.print(game.tick)")  # never ticks
