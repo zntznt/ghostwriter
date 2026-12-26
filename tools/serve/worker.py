@@ -68,13 +68,17 @@ class BuildWorker:
                     raise JobFailed(value)
                 else:
                     return value
-        except (EOFError, OSError):
+        except JobFailed:  # its answer: the worker is ready for the next task
+            raise
+        except Exception as e:  # it may still answer, and the next task would take that for its own
             with self._lock:
                 killed = self._killed
                 self._stop()
             if killed:
                 raise Cancelled from None
-            raise JobFailed("worker crashed") from None
+            if isinstance(e, (EOFError, OSError)):
+                raise JobFailed("worker crashed") from None
+            raise
 
     def kill(self) -> None:
         with self._lock:

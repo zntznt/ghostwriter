@@ -26,6 +26,7 @@ from tools.serve import config, estimates
 from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
 from tools.serve.jobs import Jobs
+from tools.serve.worker import BuildWorker
 from validator.server import _free_port
 from tools.codec import encode
 from validator.validate import Report
@@ -891,12 +892,36 @@ class Builds(unittest.TestCase):
         job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
         self.assertEqual(job["state"], "done", job)
 
+    def test_an_answer_left_unread_is_not_the_next_jobs(self):
+        ends, answers = [], iter(("first", "second"))
+
+        def start(w):  # a worker that has answered already
+            w._conn, child = multiprocessing.Pipe()
+            w._proc = mock.Mock()
+            ends.append(child)
+            child.send(("phase", "building"))
+            child.send(("done", next(answers)))
+
+        def stop(w):
+            w._conn.close()
+            w._proc = w._conn = None
+
+        with mock.patch.multiple(BuildWorker, _start=start, _stop=stop):
+            w = BuildWorker()
+            with self.assertRaises(MemoryError):
+                w.call({}, mock.Mock(side_effect=MemoryError))
+            self.assertEqual(w.call({}, mock.Mock()), "second")
+            stop(w)
+        for child in ends:
+            child.close()
+
     def test_settings_left_out_or_empty_are_the_generators_defaults(self):
-        for params in ({"item": "iron-gear-wheel"}, {"item": "iron-gear-wheel", "rate": "", "belt": ""}):
+        # An item each: the same one would be answered from the first build.
+        for params in ({"item": "iron-gear-wheel"}, {"item": "copper-cable", "rate": "", "belt": ""}):
             with self.subTest(params):
                 job = wait(self.jobs, self.jobs.build("production", params))
                 self.assertEqual(job["state"], "done", job)
-                self.assertEqual(job["result"]["blueprint"], encode(core.gen("production", {"item": "iron-gear-wheel"}).data))
+                self.assertEqual(job["result"]["blueprint"], encode(core.gen("production", {"item": params["item"]}).data))
                 self.assertEqual(job["result"]["steps"][-1]["demand"], 5)
 
     @unittest.skipIf(os.name == "nt", "the stand-in game is a shell script")
