@@ -150,6 +150,7 @@ def rows_and_lines(item="electronic-circuit", rate=5, machine="assembling-machin
         raise ValueError(f"belt is one of {list(KITS)}")
     steps, inputs = production.solve(item, rate, machine, belt, smelt, furnace, raw, oil, research, modules,
                                      beacons, casting)
+    production.limited(steps)  # before fuse: a cell counts only its consumers
     if cells:
         steps = production.fuse(steps, item, belt, shared=cells == 2)
     rows = [_row(s) for s in steps for _ in range(s.rows)]
@@ -559,7 +560,12 @@ def _compact(layout, params, budget=None, say=False, cells=1, effort=1):
                 quarter = 0.25 if seen else 0
                 steps = max(steps_all - spent, steps_all * quarter)
                 left = max(budget - (time.monotonic() - start), budget * quarter)
-                p = rows_and_lines(**{**params, "research": research}, cells=fused)
+                try:
+                    p = rows_and_lines(**{**params, "research": research}, cells=fused)
+                except production.TooLarge:
+                    if research == asked:
+                        raise
+                    break  # more machines without the research: the plan asked for is within the limit
                 rows = [r.bp.to_dict() for r in p["rows"]]
                 if fused and not any(s.generator == "cell" for s in p["steps"]) or rows in seen:
                     continue

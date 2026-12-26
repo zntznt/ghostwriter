@@ -50,6 +50,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
+MAX_MACHINES = None  # the most machines a build of rows may ask for; None: any number
 MIN_RATE = 0.001  # near 1e-5 a chain's least steps round away: 0 rows in _size, no refinery in _oil
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
@@ -607,18 +608,39 @@ def _cell_step(p: Step, c: Step, belt: str) -> Step:
     return Step(c.item, c.demand, "cell", params, rows, _rated("cell", params), full=full)
 
 
+class TooLarge(ValueError):
+    """A plan of more than MAX_MACHINES."""
+
+
+def limited(steps: list[Step]) -> list[Step]:
+    """solve()'s steps, refused if they take more than MAX_MACHINES: ask before the first of their rows is built."""
+    if MAX_MACHINES is not None and (n := sum(map(machines, steps))) > MAX_MACHINES:
+        raise TooLarge(f"this takes {n} machines, over the limit of {MAX_MACHINES}: "
+                       "build less at once")
+    return steps
+
+
+def limited_row(generator: str, params: dict) -> None:
+    """limited() for the machines one row is asked for with: before its generator runs, since planning a row can lay
+    it out. Without a number nothing is checked: the row has its generator's own size."""
+    count = params.get("machines") or params.get("furnaces") or params.get("consumers")
+    if isinstance(count, (int, float)):  # anything else, and wrong sides, the generator refuses
+        limited([Step("", 0, generator, {"machines": count, "sides": 1 if params.get("sides") == 1 else 2}, 1, 0)])
+
+
 def parts(item="electronic-circuit", rate=5, machine="assembling-machine-2", belt="transport-belt", smelt=0,
           furnace="steel-furnace", raw="", oil=0, research="", modules="", beacons="",
           casting="") -> list[tuple[str, dict]]:
     """(generator, params) of each row, in book order."""
     steps, _ = solve(item, rate, machine, belt, smelt, furnace, raw, oil, research, modules, beacons, casting)
-    return [(s.generator, s.params) for s in steps for _ in range(s.rows)]
+    return [(s.generator, s.params) for s in limited(steps) for _ in range(s.rows)]
 
 
 def build(item="electronic-circuit", rate=5, machine="assembling-machine-2", belt="transport-belt", smelt=0,
           furnace="steel-furnace", raw="", oil=0, research="", modules="", beacons="",
           casting="") -> BlueprintBook:
     steps, inputs = solve(item, rate, machine, belt, smelt, furnace, raw, oil, research, modules, beacons, casting)
+    limited(steps)
     book = BlueprintBook()
     book.label = f"Production: {rate:g} {item}/s"
     supply = ", ".join(f"{v:.3g} {k}/s" for k, v in inputs.items() if v > 0) or "nothing"
@@ -664,6 +686,7 @@ def chain_tests(item="electronic-circuit", rate=5, machine="assembling-machine-2
     from validator.flow import Flow
 
     steps, inputs = solve(item, rate, machine, belt, smelt, furnace, raw, oil, research, modules, beacons, casting)
+    limited(steps)
     rows = []  # (blueprint data, ids, flow) per row
     for s in steps:
         gen = GENERATORS[s.generator]
