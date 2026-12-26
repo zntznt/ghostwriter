@@ -21,7 +21,7 @@ from mcp_types import LATEST_PROTOCOL_VERSION
 from starlette.requests import Request
 
 from generators import assembly_row, factory, fluid_row, production, smelting_column
-from tools import bp, core, rates
+from tools import bp, compact, core, rates
 from tools.serve import config, estimates
 from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
@@ -87,6 +87,24 @@ class Core(unittest.TestCase):
         self.assertEqual(core.gen("production", {"item": "iron-gear-wheel", "rate": "1", "oil": ""}).data,
                          core.gen("production", {"item": "iron-gear-wheel", "rate": 1}).data)
 
+@contextlib.contextmanager
+def time_limit(seconds):
+    """Fail a test still running after this long, where it is: a loop that never ends would hold CI for hours."""
+    if not hasattr(signal, "SIGALRM"):  # Windows
+        yield
+        return
+
+    def stop(*_):
+        raise AssertionError(f"still running after {seconds} s")
+    before = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
 class Estimate(unittest.TestCase):
     def test_an_estimate_is_the_plain_solve(self):
         e = core.estimate({"item": "electronic-circuit", "rate": "5"})
@@ -102,6 +120,34 @@ class Estimate(unittest.TestCase):
             with self.subTest(rate), self.assertRaisesRegex(ValueError, "rate is at least"):
                 core.estimate({"item": "electronic-circuit", "rate": rate})
         production.solve("electronic-circuit", production.MIN_RATE)  # the floor itself plans
+
+    def test_a_slow_rate_plans_one_row_a_step(self):
+        steps, _ = production.solve("electric-furnace", 0.005)  # one every 200 s
+        self.assertEqual({s.rows for s in steps}, {1})
+
+    def test_the_floor_plans_what_takes_the_least(self):
+        """At a lower floor these planned 0 rows of iron plate, or no refinery."""
+        steps, _ = production.solve("thruster-fuel", production.MIN_RATE, smelt=1, belt="turbo-transport-belt",
+                                    modules="productivity-module-3")
+        self.assertEqual({s.rows for s in steps}, {1})
+        for item, oil in (("sulfuric-acid", "advanced"), ("thruster-fuel", 1)):
+            with self.subTest(item):
+                self.assertGreater(production.solve(item, production.MIN_RATE, oil=oil)[1].get("crude-oil", 0), 0)
+
+    @time_limit(60)  # takes a few seconds
+    def test_a_factory_at_the_floor_gives_every_input_a_belt(self):
+        """Calcite takes under 1e-9 of a belt here: planned no belt, it was packed forever."""
+        p = factory.rows_and_lines(item="thruster-fuel", rate=production.MIN_RATE, casting="ore",
+                                   belt="turbo-transport-belt", modules="productivity-module-3")
+        self.assertIn("calcite", p["lines"])
+        self.assertGreater(compact.lower_bound(p)["rows"], 0)  # it packs them again, two items to a line
+
+    @time_limit(60)  # takes a few seconds
+    def test_a_factory_at_the_floor_builds(self):
+        with contextlib.redirect_stderr(io.StringIO()):  # which layout it took
+            bp = factory.build(item="thruster-fuel", rate=production.MIN_RATE, casting="ore", budget=30,
+                               belt="turbo-transport-belt", modules="productivity-module-3")
+        self.assertIn("foundry", {e["name"] for e in bp.to_dict()["blueprint"]["entities"]})
 
     def test_unknown_settings_are_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown setting speed"):

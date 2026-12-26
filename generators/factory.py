@@ -249,7 +249,7 @@ def _lines(rows: list[Row], inputs: dict[str, float], item: str, rate: float, be
         if fluid:  # one pipe carries any amount here
             groups = [(units, [p for _, p in makers.get(name, [])])]
         elif supplied:  # as many belts as the users need, each feeding some of them
-            groups = [(group, []) for group in _bins(units, [cap] * math.ceil(total / cap - 1e-9))]
+            groups = [(group, []) for group in _bins(units, [cap] * max(1, math.ceil(total / cap - 1e-9)))]
         else:  # users packed into belts a little under full, then the rows' output shared out
             fewest = max(1, math.ceil(total / (fill * cap) - 1e-9))
             # Whole ports first; failing that, a port's two lanes may come from two lines.
