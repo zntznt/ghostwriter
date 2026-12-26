@@ -68,13 +68,17 @@ class BuildWorker:
                     raise JobFailed(value)
                 else:
                     return value
-        except (EOFError, OSError):
+        except JobFailed:  # its answer: the worker is ready for the next task
+            raise
+        except Exception as e:  # it may still answer, and the next task would take that for its own
             with self._lock:
                 killed = self._killed
                 self._stop()
             if killed:
                 raise Cancelled from None
-            raise JobFailed("worker crashed") from None
+            if isinstance(e, (EOFError, OSError)):
+                raise JobFailed("worker crashed") from None
+            raise
 
     def kill(self) -> None:
         with self._lock:
@@ -83,10 +87,16 @@ class BuildWorker:
 
     def _start(self):
         self._stop()
-        self._conn, child = self._ctx.Pipe()
-        self._proc = self._ctx.Process(target=_serve, args=(child,), daemon=True, name="ghostwriter-build")
-        self._proc.start()
-        child.close()  # so the parent's recv sees EOF when the child dies
+        conn, child = self._ctx.Pipe()
+        proc = self._ctx.Process(target=_serve, args=(child,), daemon=True, name="ghostwriter-build")
+        try:
+            proc.start()
+        except OSError as e:  # out of processes or memory: the next call tries again
+            conn.close()
+            raise JobFailed(f"the build worker couldn't start: {e}") from None
+        finally:
+            child.close()  # so the parent's recv sees EOF when the child dies
+        self._proc, self._conn = proc, conn
 
     def _stop(self):
         if self._proc is not None:

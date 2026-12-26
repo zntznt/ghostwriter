@@ -5,7 +5,7 @@ import threading
 import uuid
 
 from tools import core, observe
-from tools.serve.worker import BuildWorker, Cancelled, JobFailed
+from tools.serve.worker import BuildWorker, Cancelled
 
 
 def _public(result):
@@ -145,7 +145,7 @@ class Jobs:
                 result = self._worker.call(job["task"], phase)
             except Cancelled:
                 continue  # cancel() already set the state
-            except JobFailed as e:
+            except Exception as e:  # JobFailed, or anything else: this thread runs every later job
                 with self._lock:
                     if job["state"] == "running":
                         job["state"], job["error"] = "failed", str(e)

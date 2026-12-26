@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import multiprocessing.process
 import os
 import signal
 import socket
@@ -25,6 +26,7 @@ from tools.serve import config, estimates
 from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
 from tools.serve.jobs import Jobs
+from tools.serve.worker import BuildWorker
 from validator.server import _free_port
 from tools.codec import encode
 from validator.validate import Report
@@ -474,6 +476,24 @@ class Http(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("host", body["error"])
 
+    def test_a_rate_too_large_to_plan_is_a_400(self):
+        status, body = request(self.port, "POST", "/api/estimate", {"params": {"item": "electronic-circuit", "rate": 1e308}})
+        self.assertEqual(status, 400, body)
+        self.assertIn("rate", body["error"])
+
+    def test_observe_watches_the_configured_target_with_the_callers_settings(self):
+        from tools import observe
+
+        config.save({"host": "10.0.0.2", "port": 27016, "password": "pw"})
+        self.addCleanup(lambda: config.save(dict(config.DEFAULT)))
+        with mock.patch.object(observe, "observe_target", return_value={"state": "done", "groups": []}) as watch:
+            status, body = request(self.port, "POST", "/api/observe", {"seconds": 7, "suggest": 3, "target": "rated"},
+                                   headers={"X-Ghostwriter-Token": self.service.token})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(wait(self.service.jobs, body["job"], timeout=10)["state"], "done")
+        self.assertEqual(watch.call_args.args, ("10.0.0.2", 27016, "pw"))
+        self.assertLessEqual({"seconds": 7, "suggest": 3, "target": "rated"}.items(), watch.call_args.kwargs.items())
+
     def test_observe_without_a_password_says_how_to_set_one(self):
         config.save(dict(config.DEFAULT))
         status, body = request(self.port, "POST", "/api/observe", {}, headers={"X-Ghostwriter-Token": self.service.token})
@@ -907,6 +927,68 @@ class Builds(unittest.TestCase):
         self.assertEqual(wait(self.jobs, job_id, timeout=10)["state"], "cancelled")
         # the next build starts a fresh worker and finishes
         self.assertEqual(wait(self.jobs, self.jobs.build("production", {"item": "iron-gear-wheel", "rate": 2}))["state"], "done")
+
+    def test_a_worker_that_cannot_start_fails_its_job_only(self):
+        jobs = Jobs()
+        self.addCleanup(jobs.close)
+        with mock.patch.object(multiprocessing.process.BaseProcess, "start", side_effect=OSError("out of processes")):
+            job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}), timeout=10)
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("out of processes", job["error"])
+        job = wait(jobs, jobs.build("production", {"item": "iron-gear-wheel", "rate": 1}))
+        self.assertEqual(job["state"], "done", job)
+
+    def test_an_answer_left_unread_is_not_the_next_jobs(self):
+        ends, answers = [], iter(("first", "second"))
+
+        def start(w):  # a worker that has answered already
+            w._conn, child = multiprocessing.Pipe()
+            w._proc = mock.Mock()
+            ends.append(child)
+            child.send(("phase", "building"))
+            child.send(("done", next(answers)))
+
+        def stop(w):
+            w._conn.close()
+            w._proc = w._conn = None
+
+        with mock.patch.multiple(BuildWorker, _start=start, _stop=stop):
+            w = BuildWorker()
+            with self.assertRaises(MemoryError):
+                w.call({}, mock.Mock(side_effect=MemoryError))
+            self.assertEqual(w.call({}, mock.Mock()), "second")
+            stop(w)
+        for child in ends:
+            child.close()
+
+    def test_settings_left_out_or_empty_are_the_generators_defaults(self):
+        # An item each: the same one would be answered from the first build.
+        for params in ({"item": "iron-gear-wheel"}, {"item": "copper-cable", "rate": "", "belt": ""}):
+            with self.subTest(params):
+                job = wait(self.jobs, self.jobs.build("production", params))
+                self.assertEqual(job["state"], "done", job)
+                self.assertEqual(job["result"]["blueprint"], encode(core.gen("production", {"item": params["item"]}).data))
+                self.assertEqual(job["result"]["steps"][-1]["demand"], 5)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in game is a shell script")
+    def test_cancel_while_the_game_starts_leaves_no_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, temp = Path(tmp, "factorio/bin/x64/factorio"), Path(tmp, "temp")
+            for d in (exe.parent, Path(tmp, "factorio/data"), temp):
+                d.mkdir(parents=True)
+            Path(tmp, "factorio/data/server-settings.example.json").write_text("{}")
+            exe.write_text("#!/bin/sh\nexec sleep 60\n")  # a game that never gets ready
+            exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"FACTORIO": str(exe), "TMPDIR": str(temp)}):
+                jobs = Jobs()  # a fresh worker spawned with that environment
+                self.addCleanup(jobs.close)
+                job_id = jobs.validate(entry="logistics/gated-requester.json")
+                deadline = time.monotonic() + 30
+                while not list(temp.glob("ghostwriter-validator-*/server.log")):
+                    self.assertLess(time.monotonic(), deadline, "the game never started")
+                    time.sleep(0.05)
+            jobs.cancel(job_id)
+            self.assertEqual(list(temp.glob("ghostwriter-validator-*")), [])
 
     def test_only_service_generators_build(self):
         for name in ("platform", "gated_requester", "../tools/bp"):

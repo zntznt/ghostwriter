@@ -21,13 +21,17 @@ class Rcon:
         self.host, self.port = host, port
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self._id = 0
-        self._send(AUTH, password)
-        while True:  # some servers send an empty RESPONSE before AUTH_RESPONSE
-            response_id, kind, _ = self._recv()
-            if kind == AUTH_RESPONSE:
-                break
-        if response_id == -1:
-            raise RconError("RCON authentication failed")
+        try:
+            self._send(AUTH, password)
+            while True:  # some servers send an empty RESPONSE before AUTH_RESPONSE
+                response_id, kind, _ = self._recv()
+                if kind == AUTH_RESPONSE:
+                    break
+            if response_id == -1:
+                raise RconError("RCON authentication failed")
+        except BaseException:
+            self.close()
+            raise
 
     def command(self, text: str) -> str:
         request_id = self._send(EXEC, text)
