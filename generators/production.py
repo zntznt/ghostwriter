@@ -50,7 +50,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
-MAX_MACHINES = None  # the most machines a build may plan; None: any number
+MAX_MACHINES = None  # the most machines a production or factory build may plan; None: any number
 MIN_RATE = 0.001  # near 1e-5 a chain's least steps round away: 0 rows in _size, no refinery in _oil
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
@@ -608,11 +608,15 @@ def _cell_step(p: Step, c: Step, belt: str) -> Step:
     return Step(c.item, c.demand, "cell", params, rows, _rated("cell", params), full=full)
 
 
+class TooLarge(ValueError):
+    """A plan of more than MAX_MACHINES."""
+
+
 def limited(steps: list[Step]) -> list[Step]:
     """solve()'s steps, refused if they take more than MAX_MACHINES: ask before the first of their rows is built."""
     if MAX_MACHINES is not None and (n := sum(map(machines, steps))) > MAX_MACHINES:
-        raise ValueError(f"this takes {n} machines, over the limit of {MAX_MACHINES}: "
-                         "lower the rate or split the build")
+        raise TooLarge(f"this takes {n} machines, over the limit of {MAX_MACHINES}: "
+                       "lower the rate or split the build")
     return steps
 
 

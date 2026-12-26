@@ -165,6 +165,24 @@ class Estimate(unittest.TestCase):
             with mock.patch.object(production, "MAX_MACHINES", 1):  # an estimate builds nothing either
                 self.assertEqual(core.estimate(gears)["range"]["max"], None)
 
+    def test_a_factorys_plan_without_research_may_be_over_the_limit(self):
+        """It is only an alternative: the plan asked for is laid out without it."""
+        def over(research):
+            def plan(**params):
+                if params["research"] == research:
+                    raise production.TooLarge("over the limit")
+                return {"rows": [], "steps": []}
+            return mock.patch.object(factory, "rows_and_lines", autospec=True, side_effect=plan)
+
+        asked = {"research": "inserter-capacity-bonus=7"}
+        with mock.patch.dict(factory._COMPACT), \
+                mock.patch.object(compact, "lower_bound", side_effect=compact.CompactError("none")) as laid_out:
+            with over(""):
+                self.assertIsNone(factory._compact("compact", asked, cells=0))
+            self.assertEqual(laid_out.call_count, 1)
+            with over(asked["research"]), self.assertRaises(production.TooLarge):
+                factory._compact("compact", {**asked, "rate": 6}, cells=0)
+
     def test_unknown_settings_are_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown setting speed"):
             core.estimate({"item": "electronic-circuit", "rate": 1, "speed": 2})
