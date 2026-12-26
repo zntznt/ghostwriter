@@ -17,7 +17,7 @@ from mcp_types import LATEST_PROTOCOL_VERSION
 from starlette.requests import Request
 
 from generators import assembly_row, factory, fluid_row, production, smelting_column
-from tools import bp, core, rates
+from tools import bp, compact, core, rates
 from tools.serve import config, estimates
 from tools.factorio import locate
 from tools.serve.app import Service, make_app, require_token
@@ -116,6 +116,13 @@ class Estimate(unittest.TestCase):
         p = factory.rows_and_lines(item="thruster-fuel", rate=production.MIN_RATE, casting="ore",
                                    belt="turbo-transport-belt", modules="productivity-module-3")
         self.assertIn("calcite", p["lines"])
+        self.assertGreater(compact.lower_bound(p)["rows"], 0)  # it packs them again, two items to a line
+
+    def test_a_factory_at_the_floor_builds(self):
+        with contextlib.redirect_stderr(io.StringIO()):  # which layout it took
+            bp = factory.build(item="thruster-fuel", rate=production.MIN_RATE, casting="ore", budget=30,
+                               belt="turbo-transport-belt", modules="productivity-module-3")
+        self.assertIn("foundry", {e["name"] for e in bp.to_dict()["blueprint"]["entities"]})
 
     def test_unknown_settings_are_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown setting speed"):
