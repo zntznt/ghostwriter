@@ -211,7 +211,7 @@ def _shared(p):
 
     def own_lines(item, chosen):
         got = units(item, chosen)
-        return factory._bins(got, [cap] * math.ceil(sum(d for *_, d in got) / cap - 1e-9)) if got else []
+        return factory._bins(got, [cap] * max(1, math.ceil(sum(d for *_, d in got) / cap - 1e-9))) if got else []
 
     items = sorted({i for pair, _ in candidates for i in pair})
     count = lambda chosen: len(chosen) + sum(len(own_lines(i, chosen)) for i in items)  # noqa: E731

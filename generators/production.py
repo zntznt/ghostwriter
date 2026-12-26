@@ -50,7 +50,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
-MIN_RATE = 0.01  # below about 1e-9 of a row's rate, _size plans 0 rows
+MIN_RATE = 0.001  # near 1e-5 a chain's least steps round away: 0 rows in _size, no refinery in _oil
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
 # only when petroleum gas is all that's needed, see _oil), oil=advanced is the
