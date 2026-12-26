@@ -1,0 +1,52 @@
+# Time and peak memory of three small builds the tests already use, one after another.
+# Observations only: no number passes or fails, and nothing is deployed or kept.
+name: Ordinary build observations
+
+on:
+  push:
+    branches: [observe/ordinary-builds]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ordinary-builds
+
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2  # setup and all three builds
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Three builds, a new process each
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OBSERVE: |
+            import resource, sys, time
+            from generators import factory, production
+            from tools import core
+
+            name, item, rate = sys.argv[1:]
+            assert resource.getrlimit(resource.RLIMIT_AS)[1] == 2 << 30, "the memory cap isn't set"
+            peak = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+            params = {"item": item, "rate": float(rate)}
+            machines = sum(map(production.machines, production.solve(**params)[0]))
+            before, start = peak(), time.monotonic()
+            core.run_build(name, params, False, lambda phase: None)
+            print(f"{name} {item} {rate}/s: {machines} machines, {time.monotonic() - start:.1f} s, "
+                  f"peak {peak():.0f} MiB ({before:.0f} before the build)", flush=True)
+        run: |
+          ulimit -v 2097152  # KiB: 2 GiB for each process
+          python -c "$OBSERVE" production iron-gear-wheel 1
+          python -c "$OBSERVE" production electronic-circuit 5
+          python -c "$OBSERVE" factory automation-science-pack 1
