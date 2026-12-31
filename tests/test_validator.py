@@ -534,6 +534,20 @@ class Validator(unittest.TestCase):
             report = self.run_flow(data, flows, ids)
             self.assertTrue(report.ok, (params, report.lines()))
 
+    def test_a_factory_faster_than_its_target_draws_its_full_speed_estimate(self):
+        # Two science machines make 1.8 times the 2/s asked for, and the test feeds and drains all of it.
+        params = {"item": "automation-science-pack", "rate": 2, "machine": "assembling-machine-3",
+                  "modules": "productivity-module-3", "beacons": "speed-module-3"}
+        bp = factory.build(**params)
+        steps = factory.kept_steps(**params)
+        times = production.headroom(steps)
+        report = Report(self.server.version)
+        [got] = run_flow_tests(self.server, bp.to_dict(), factory.flow_tests(**params),
+                               {e.id: n for n, e in enumerate(bp.entities, start=1) if e.id}, report)
+        self.assertTrue(report.ok, report.lines())
+        self.assertAlmostEqual(got.rate(params["item"]) / (times * params["rate"]), 1, delta=0.05)
+        self.assertAlmostEqual(got.watts / sum(production.watts(s, times) for s in steps), 1, delta=0.05, msg=got.power)
+
     def test_factory_with_a_cut_line_fails(self):
         # Without the first splitter on the copper line, nothing north of it gets copper.
         bp = factory.build(item="electronic-circuit", rate=5, layout="bus")

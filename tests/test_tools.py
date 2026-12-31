@@ -683,6 +683,10 @@ class FluidRow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "is a fluid"):
             fluid_row.plan(recipe="sulfuric-acid")  # a fluid product
 
+    def test_too_many_solids_says_so(self):
+        with self.assertRaisesRegex(ValueError, r"no layout fits \(4 solid ingredients, .* carry 3\)"):
+            fluid_row.plan(recipe="supercapacitor", machine="electromagnetic-plant", belt="turbo-transport-belt")
+
 
 def pipe_networks(bp: dict) -> dict:
     return pipes.networks(bp)
@@ -1895,7 +1899,20 @@ class Power(unittest.TestCase):
         self.assertTrue(all(production.watts(s) > 0 for s in steps))
         self.assertTrue(any(s.tradeoff for s in steps))
         self.assertRegex("\n".join(lines), r"beacons (kept|dropped): [+-]\d+ tiles, [+-][\d.]+ MW")
-        self.assertEqual(f"{rates.megawatts(sum(map(production.watts, steps)))} in all", lines[-1])
+        self.assertEqual(f"{rates.megawatts(sum(map(production.watts, steps)))} in all", lines[-2])
+        # Two of the science pack's machines make 1.8 times the rate: the last line says what that draws.
+        times = production.headroom(steps)
+        self.assertAlmostEqual(times, min(s.rows * s.rate / s.demand for s in steps))
+        self.assertGreater(times, 1.5)
+        full = sum(production.watts(s, times) for s in steps)
+        self.assertTrue(lines[-1].startswith(f"{rates.megawatts(full)} at full speed ({times:.2g} times the rate)"))
+
+    def test_the_planner_leaves_out_full_speed_where_its_the_target(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            steps, _ = production.solve("iron-gear-wheel", 1)
+            steps, _ = production.solve("iron-gear-wheel", production.headroom(steps) / production.SLACK)
+        self.assertTrue(production.power_lines(steps)[-1].endswith(" in all"))
 
 
 class Factory(unittest.TestCase):

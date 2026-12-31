@@ -44,6 +44,7 @@ from tools import layout, rates
 MARGIN = 0.85
 REGULAR = ("inserter", "fast-inserter", "bulk-inserter")
 LONG = "long-handed-inserter"
+MAX_SOLIDS = 3  # one beside the product, two on the far belt (a lane each)
 MACHINES = ("chemical-plant", "assembling-machine-2", "assembling-machine-3")
 # Basic inserters can't fill a product lane to the top: explosives (2 per craft,
 # 0.5/s per plant) reached 87% of a yellow lane but not 93%; fast ones reached
@@ -158,6 +159,9 @@ def plans(recipe="plastic-bar", machine="", belt="transport-belt", sides=2, mach
                                research=rates.research_key(research)))
     if fewest is not None:
         why.add(f"one machine needs at least {fewest} inserters on a side where {s} fit")
+    if len(solids) > MAX_SOLIDS:  # every split above left more than two for the far belt
+        raise ValueError(f"{recipe} in {machine} on {belt}: no layout fits ({len(solids)} solid ingredients, "
+                         f"and a fluid row's belts carry {MAX_SOLIDS})")
     if not candidates:
         hints = (["a slower machine"] if why else []) + (["a faster belt"] if any("lane" in w for w in why) else [])
         if fewest is not None and not research and not inserter:

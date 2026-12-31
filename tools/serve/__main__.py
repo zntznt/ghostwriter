@@ -13,11 +13,22 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8765)
     port = ap.parse_args(argv).port
     print(f"ghostwriter service on http://127.0.0.1:{port}/ (MCP at /mcp)", flush=True)
-    # Their default action ends the process without unwinding to the close below; uvicorn hands SIGTERM back and
-    # leaves SIGHUP (a closed terminal) alone. One already ignored (nohup) stays ignored.
+    # Their default action ends the process without unwinding to the close below. uvicorn stops on SIGTERM and hands
+    # it back once stopped, but leaves SIGHUP (a closed terminal) alone: exiting on that one directly would raise
+    # inside whatever its event loop is running, which can swallow it, so it's passed on as a SIGTERM.
+    # One already ignored (nohup) stays ignored.
+    stopped_by = []
+
+    def stop(signum, _):
+        stopped_by.append(signum)
+        if signum != signal.SIGTERM:
+            signal.raise_signal(signal.SIGTERM)
+        else:
+            sys.exit(128 + stopped_by[0])
+
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is signal.SIG_DFL:
-            signal.signal(getattr(signal, name), lambda signum, _: sys.exit(128 + signum))
+            signal.signal(getattr(signal, name), stop)
     service = Service()
     try:
         uvicorn.run(make_app(service, port), host="127.0.0.1", port=port)

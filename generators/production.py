@@ -50,6 +50,7 @@ BUFFER_SECONDS, BUFFER_MIN = 20, 5  # chain tests: output pooled before a produc
 # short, since every idle inserter swing falls through to the end (a robot frame
 # chain made 91% of its target with cable and circuits sized to the last item).
 SLACK = 1.05
+FULL_SPEED_NOTE = 1.1  # power_lines gives the draw at full speed where it is this much over the target's
 MIN_RATE = 0.001  # near 1e-5 a chain's least steps round away: 0 rows in _size, no refinery in _oil
 CRACKING = ("heavy-oil-cracking", "light-oil-cracking")
 # The recipes each oil= value plans with: oil=1 picks the fewest tiles among them (basic
@@ -379,10 +380,16 @@ def _size(item, demand, how, belt, furnace, tiers, extra=None) -> Step:
     raise ValueError(f"{item}: no row fits ({errors[-1]}); pass raw={item} to supply it instead")
 
 
-def watts(s: Step) -> float:
-    """Average electric W of a step's rows making its demand."""
+def watts(s: Step, times: float = 1) -> float:
+    """Average electric W of a step's rows making `times` its demand."""
     p = plan_of(s.generator, s.params)
-    return s.rows * p.watts(min(1.0, s.demand / (s.rows * s.rate))) if s.rate else 0.0
+    return s.rows * p.watts(min(1.0, times * s.demand / (s.rows * s.rate))) if s.rate else 0.0
+
+
+def headroom(steps: list[Step]) -> float:
+    """How many times the target rate the steps make, connected, when nothing holds them back
+    (inputs plentiful, the product taken away): what the tightest step can."""
+    return min((s.rows * s.rate / s.demand for s in steps if s.demand > 0 and s.rate), default=1.0)
 
 
 def machines(s: Step) -> int:
@@ -407,7 +414,9 @@ def breakpoints(steps: list[Step], rate: float) -> list[dict]:
 
 
 def power_lines(steps: list[Step]) -> list[str]:
-    """Each step's draw, with what beacons add where they were weighed, then the total."""
+    """Each step's draw, with what beacons add where they were weighed, then the total, and
+    the total at full speed where rounding up to whole machines leaves the steps faster
+    than the target: a grid sized for the first runs short if the product is all taken."""
     lines = []
     for s in steps:
         line = f"{s.item} {rates.megawatts(watts(s))}"
@@ -415,7 +424,13 @@ def power_lines(steps: list[Step]) -> list[str]:
             tiles, w = s.tradeoff
             line += f" (beacons {'kept' if 'beacons' in s.params else 'dropped'}: {tiles:+d} tiles, {w / 1e6:+.2g} MW)"
         lines.append(line)
-    return lines + [f"{rates.megawatts(sum(map(watts, steps)))} in all"]
+    total, times = sum(map(watts, steps)), headroom(steps)
+    lines.append(f"{rates.megawatts(total)} in all")
+    full = sum(watts(s, times) for s in steps)
+    if full > FULL_SPEED_NOTE * total:
+        lines.append(f"{rates.megawatts(full)} at full speed ({times:.2g} times the rate), "
+                     "if inputs and room for the product allow")
+    return lines
 
 
 def _beacons_per_machine(kind, machine, sides) -> int:

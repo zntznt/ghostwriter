@@ -615,6 +615,22 @@ main.Service = Service
 main.main(["--port", sys.argv[1]])
 """
 
+# Gets its SIGHUP while it answers the first request.
+HANGING_UP = CLOSING.replace("main.Service = Service\n", """main.Service = Service
+import signal
+make_app = main.make_app
+
+def hanging_up(*args):
+    app = make_app(*args)
+    async def wrapped(scope, receive, send):
+        await app(scope, receive, send)
+        if scope["type"] == "http":
+            signal.raise_signal(signal.SIGHUP)
+    return wrapped
+
+main.make_app = hanging_up
+""")
+
 
 class Main(unittest.TestCase):
     def setUp(self):
@@ -623,10 +639,10 @@ class Main(unittest.TestCase):
             if hasattr(signal, name):
                 self.addCleanup(signal.signal, getattr(signal, name), signal.getsignal(getattr(signal, name)))
 
-    def stopped_by(self, signum, **popen):
+    def stopped_by(self, signum, script=CLOSING, **popen):
         """What the service printed, and its exit code, once `signum` stopped it (or 5 s after, when it didn't)."""
         port = _free_port(socket.SOCK_STREAM)
-        with subprocess.Popen([sys.executable, "-c", CLOSING, str(port)], stdout=subprocess.PIPE,
+        with subprocess.Popen([sys.executable, "-c", script, str(port)], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, **popen) as proc:
             try:
                 deadline = time.monotonic() + 30
@@ -637,7 +653,8 @@ class Main(unittest.TestCase):
                     except OSError:
                         self.assertLess(time.monotonic(), deadline, "the service did not start")
                         time.sleep(0.05)
-                proc.send_signal(signum)
+                if signum is not None:  # else the script signals itself
+                    proc.send_signal(signum)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(5)
                 running = proc.poll() is None
@@ -652,6 +669,13 @@ class Main(unittest.TestCase):
                 out, code = self.stopped_by(signum)
                 self.assertIn("closed", out)
                 self.assertEqual(code, 128 + signum)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
+    def test_a_closed_terminal_stops_the_service_mid_request(self):
+        # Raised inside a request, where an exception ends the request rather than the service.
+        out, code = self.stopped_by(None, script=HANGING_UP)
+        self.assertIn("closed", out)
+        self.assertEqual(code, 128 + signal.SIGHUP)
 
     @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
     def test_nohup_keeps_the_service_running(self):
